@@ -141,11 +141,11 @@ scene.add(marker);
 const hud = (() => {
   const canvas = document.createElement('canvas');
   canvas.width = 640;
-  canvas.height = 200;
+  canvas.height = 260;
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.32, 0.1),
+    new THREE.PlaneGeometry(0.32, 0.13),
     new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false, depthWrite: false })
   );
   mesh.position.set(0, -0.14, -0.5);
@@ -174,14 +174,15 @@ function updateHud(now) {
 
   const lines = [
     `Boden: ${floorSource}  y = ${floorY.toFixed(2)} m   Flächen: ${planeCount < 0 ? 'keine Raumdaten' : planeCount}${floorPlaneSeen ? ' (Boden erkannt)' : ''}`,
+    `Scan ${planeFloorY === null ? '–' : planeFloorY.toFixed(2)}  Tiefe ${hitFloorY === null ? '–' : hitFloorY.toFixed(2)} (${hitSamples.length})  Begr. 0.00`,
     `Kopf: x ${headPos.x.toFixed(2)}  y ${headPos.y.toFixed(2)}  z ${headPos.z.toFixed(2)}   Abstand Ring: ${toMarker.toFixed(2)} m`,
     `Blöcke: ${objects.length}   max. bewegt: ${maxMoved.toFixed(2)} m   unter Boden: ${belowFloor}`,
   ];
   const ctx = hud.canvas.getContext('2d');
-  ctx.clearRect(0, 0, 640, 200);
+  ctx.clearRect(0, 0, 640, 260);
   ctx.fillStyle = 'rgba(10, 14, 24, 0.75)';
   ctx.beginPath();
-  ctx.roundRect(2, 2, 636, 196, 16);
+  ctx.roundRect(2, 2, 636, 256, 16);
   ctx.fill();
   ctx.fillStyle = '#e8f0ff';
   ctx.font = '26px ui-monospace, monospace';
@@ -192,7 +193,9 @@ function updateHud(now) {
 
 // ================= Boden: Höhe des echten Bodens =================
 let floorY = 0;            // aktuelle Bodenhöhe in Metern
-let floorSource = 'none';  // 'none' = noch unbekannt, 'planes' = aus dem Raumscan, 'manual' = per Controller gesetzt
+let floorSource = 'none';  // 'none' = noch unbekannt (Boden der Freiraumbegrenzung), 'planes' = aus dem Raumscan,
+                           // 'depth' = live mit dem Tiefensensor gemessen, 'manual' = per Controller gesetzt
+let planeFloorY = null;    // Bodenhöhe laut Raumscan (nur zur Anzeige/Diagnose)
 
 function setFloor(y) {
   floorY = y;
@@ -221,7 +224,7 @@ function detectFloor(frame) {
   planeCount = planes ? planes.size : -1;
 
   // Einmal gefundener Boden bleibt fest – sonst könnte er beim Herumlaufen springen
-  if (floorSource !== 'none' || !planes || planes.size === 0) return;
+  if (planeFloorY !== null || !planes || planes.size === 0) return;
   const ref = renderer.xr.getReferenceSpace();
   camera.getWorldPosition(headPos);
 
@@ -241,11 +244,73 @@ function detectFloor(frame) {
   }
   const best = floor ?? lowest;
   if (best !== null) {
-    setFloor(best);
-    floorSource = 'planes';
-    // Kam der Boden erst, nachdem die Mauer schon stand: Mauer auf dem richtigen Boden neu aufbauen
-    if (!waitingForSpawn) respawnInFront();
+    planeFloorY = best;
+    // Der Raumscan ist nur ein erster Schätzwert: die Live-Messung (Tiefensensor) und A/X haben Vorrang
+    if (floorSource === 'none') applyFloor(best, 'planes');
   }
+}
+
+// Setzt den Boden und baut die Mauer neu auf, wenn sie schon steht und sich die Höhe merklich ändert
+function applyFloor(y, source) {
+  const changed = Math.abs(y - floorY) > 0.03;
+  setFloor(y);
+  floorSource = source;
+  if (changed && !waitingForSpawn) respawnInFront();
+}
+
+// ---- Live-Messung des Bodens per Hit-Test (Quest 3: Tiefensensor) ----
+// Ein Strahl zeigt vom Kopf senkrecht nach unten, einer in Blickrichtung. Jeder Treffer auf einer waagrechten
+// Fläche weit unter dem Kopf ist ein Messpunkt. Tische/Sofas liefern auch Punkte, liegen aber HÖHER –
+// darum zählt die tiefste Häufung von Punkten. Unabhängig davon, wie gut Begrenzung oder Raumscan kalibriert sind.
+const hitSources = [];
+const hitSamples = [];
+let hitFloorY = null;
+const hitNormal = new THREE.Vector3();
+const hitQuat = new THREE.Quaternion();
+
+async function setupHitTest(session) {
+  hitSources.length = 0;
+  hitSamples.length = 0;
+  hitFloorY = null;
+  if (!session.requestHitTestSource) return;
+  try {
+    const viewer = await session.requestReferenceSpace('viewer');
+    const rays = [undefined]; // Blickrichtung
+    if (typeof XRRay !== 'undefined') rays.push(new XRRay({ x: 0, y: 0, z: 0, w: 1 }, { x: 0, y: -1, z: 0, w: 0 }));
+    for (const offsetRay of rays) {
+      hitSources.push(await session.requestHitTestSource(offsetRay ? { space: viewer, offsetRay } : { space: viewer }));
+    }
+  } catch (e) { /* Hit-Test nicht erlaubt/unterstützt */ }
+}
+
+function estimateFloorFromSamples() {
+  const ys = [...hitSamples].sort((a, b) => a - b);
+  const need = Math.max(8, Math.round(ys.length * 0.15));
+  for (let i = 0, j = 0; i < ys.length; i++) {
+    while (j < ys.length && ys[j] <= ys[i] + 0.03) j++;
+    if (j - i >= need) return ys[(i + j - 1) >> 1]; // Mitte der tiefsten Häufung
+  }
+  return null;
+}
+
+function measureFloorByHitTest(frame) {
+  if (!frame || hitSources.length === 0 || floorSource === 'manual' || floorSource === 'depth') return;
+  const ref = renderer.xr.getReferenceSpace();
+  camera.getWorldPosition(headPos);
+  for (const source of hitSources) {
+    for (const hit of frame.getHitTestResults(source)) {
+      const pose = hit.getPose(ref);
+      if (!pose) continue;
+      const { position: p, orientation: o } = pose.transform;
+      hitNormal.set(0, 1, 0).applyQuaternion(hitQuat.set(o.x, o.y, o.z, o.w));
+      if (hitNormal.y < 0.9 || p.y > headPos.y - 0.9) continue; // nur waagrechte Flächen weit unter dem Kopf
+      hitSamples.push(p.y);
+    }
+  }
+  if (hitSamples.length > 400) hitSamples.splice(0, hitSamples.length - 400);
+  if (hitSamples.length < 30) return;
+  hitFloorY = estimateFloorFromSamples();
+  if (hitFloorY !== null) applyFloor(hitFloorY, 'depth');
 }
 
 const objects = []; // Paare aus { mesh (Grafik), body (Physik) }
@@ -691,7 +756,7 @@ for (let i = 0; i < 2; i++) {
 
 // ================= Start & Spielschleife =================
 // 'plane-detection' liefert die Flächen aus dem Raumscan (die Quest fragt einmal nach der Erlaubnis für Raumdaten)
-document.body.appendChild(ARButton.createButton(renderer, { optionalFeatures: ['local-floor', 'plane-detection'] }));
+document.body.appendChild(ARButton.createButton(renderer, { optionalFeatures: ['local-floor', 'plane-detection', 'hit-test'] }));
 
 spawnWall(camera.position, new THREE.Vector3(0, 0, -1)); // Vorschau am Desktop
 
@@ -699,12 +764,14 @@ let waitingForSpawn = false;
 let sessionStart = 0;
 renderer.xr.addEventListener('sessionstart', () => {
   floorSource = 'none';
+  planeFloorY = null;
   floorPlaneSeen = false;
   planeCount = -1;
   setFloor(0);
   waitingForSpawn = true;
   sessionStart = performance.now() / 1000;
   referenceResets = 0;
+  setupHitTest(renderer.xr.getSession());
   // Meldet, wenn die Quest den Koordinatenursprung neu setzt (dann würden die Blöcke "springen")
   try {
     renderer.xr.getReferenceSpace()?.addEventListener('reset', () => { referenceResets++; });
@@ -723,11 +790,12 @@ renderer.setAnimationLoop((time, frame) => {
   const now = time / 1000;
 
   detectFloor(frame);
+  measureFloorByHitTest(frame);
 
-  // Mauer erst aufbauen, wenn der Boden gefunden wurde (spätestens nach 2 Sekunden)
+  // Mauer erst aufbauen, wenn der Boden gemessen wurde (spätestens nach 3 Sekunden)
   if (waitingForSpawn) {
     const elapsed = performance.now() / 1000 - sessionStart;
-    if ((floorSource !== 'none' && elapsed > 0.3) || elapsed > 2) {
+    if ((floorSource === 'depth' || floorSource === 'manual') && elapsed > 0.3 || elapsed > 3) {
       waitingForSpawn = false;
       respawnInFront();
     }
