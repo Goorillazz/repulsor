@@ -174,7 +174,7 @@ function updateHud(now) {
 
   const lines = [
     `Boden: ${floorSource}  y = ${floorY.toFixed(2)} m   Flächen: ${planeCount < 0 ? 'keine Raumdaten' : planeCount}${floorPlaneSeen ? ' (Boden erkannt)' : ''}`,
-    `Scan ${planeFloorY === null ? '–' : planeFloorY.toFixed(2)}  Tiefe ${hitFloorY === null ? '–' : hitFloorY.toFixed(2)} (${hitSamples.length})  Begr. 0.00`,
+    `Wände: ${walls.size}   Scan ${planeFloorY === null ? '–' : planeFloorY.toFixed(2)}  Tiefe ${hitFloorY === null ? '–' : hitFloorY.toFixed(2)} (${hitSamples.length})  Begr. 0.00`,
     `Kopf: x ${headPos.x.toFixed(2)}  y ${headPos.y.toFixed(2)}  z ${headPos.z.toFixed(2)}   Abstand Ring: ${toMarker.toFixed(2)} m`,
     `Blöcke: ${objects.length}   max. bewegt: ${maxMoved.toFixed(2)} m   unter Boden: ${belowFloor}`,
   ];
@@ -256,6 +256,97 @@ function applyFloor(y, source) {
   setFloor(y);
   floorSource = source;
   if (changed && !waitingForSpawn) respawnInFront();
+}
+
+// ---- Wände aus dem Raumscan als feste Physik-Körper ----
+// Jede senkrechte Fläche (Wand, Tür, Fenster) wird zu einer 30 cm dicken Platte, die HINTER der echten
+// Wandoberfläche liegt – die Blöcke prallen also genau an der sichtbaren Wand ab.
+// Die Umrisse werden zusammen mit der Diagnose-Anzeige (B/Y) eingeblendet.
+const WALL_THICKNESS = 0.3;
+const walls = new Map(); // XRPlane -> { body, mesh, changed }
+const wallGroup = new THREE.Group();
+scene.add(wallGroup);
+const wallLineMat = new THREE.LineBasicMaterial({ color: 0x66ffcc, transparent: true, opacity: 0.6 });
+const wallHitMat = new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
+const wallMatrix = new THREE.Matrix4();
+const wallQuat = new THREE.Quaternion();
+const wallNormal = new THREE.Vector3();
+const wallCenter = new THREE.Vector3();
+
+function removeWall(plane) {
+  const w = walls.get(plane);
+  if (!w) return;
+  world.removeBody(w.body);
+  wallGroup.remove(w.mesh);
+  w.mesh.geometry.dispose();
+  w.mesh.children[0].geometry.dispose();
+  walls.delete(plane);
+}
+
+function clearWalls() {
+  for (const plane of [...walls.keys()]) removeWall(plane);
+}
+
+function addWall(plane, pose) {
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const p of plane.polygon) {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
+  }
+  const w = maxX - minX + 0.1, d = maxZ - minZ + 0.1; // etwas Überlappung, damit an den Ecken keine Lücken bleiben
+  const cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
+  wallMatrix.fromArray(pose.transform.matrix);
+  const o = pose.transform.orientation;
+  wallQuat.set(o.x, o.y, o.z, o.w);
+
+  // Die Normale (y-Achse der Fläche) soll in den Raum zeigen, also zu dir hin – sonst Platte auf die andere Seite
+  wallNormal.set(0, 1, 0).applyQuaternion(wallQuat);
+  wallCenter.set(cx, 0, cz).applyMatrix4(wallMatrix);
+  camera.getWorldPosition(headPos);
+  const side = headPos.clone().sub(wallCenter).dot(wallNormal) >= 0 ? -1 : 1;
+
+  const bodyPos = new THREE.Vector3(cx, side * WALL_THICKNESS / 2, cz).applyMatrix4(wallMatrix);
+  const body = new CANNON.Body({ mass: 0, shape: new CANNON.Box(new CANNON.Vec3(w / 2, WALL_THICKNESS / 2, d / 2)) });
+  body.position.set(bodyPos.x, bodyPos.y, bodyPos.z);
+  body.quaternion.set(wallQuat.x, wallQuat.y, wallQuat.z, wallQuat.w);
+  world.addBody(body);
+
+  // Unsichtbare Fläche (zum Abstand-Messen beim Aufbau der Mauer) mit sichtbarem Umriss
+  const geo = new THREE.PlaneGeometry(w, d);
+  geo.rotateX(-Math.PI / 2);
+  const mesh = new THREE.Mesh(geo, wallHitMat);
+  mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), wallLineMat));
+  mesh.position.copy(wallCenter);
+  mesh.quaternion.copy(wallQuat);
+  wallGroup.add(mesh);
+
+  walls.set(plane, { body, mesh, changed: plane.lastChangedTime });
+}
+
+function updateWalls(frame) {
+  const planes = frame?.detectedPlanes;
+  if (!planes) return;
+  for (const plane of [...walls.keys()]) if (!planes.has(plane)) removeWall(plane);
+  const ref = renderer.xr.getReferenceSpace();
+  for (const plane of planes) {
+    if (plane.orientation !== 'vertical') continue;
+    const known = walls.get(plane);
+    if (known && known.changed === plane.lastChangedTime) continue;
+    const pose = frame.getPose(plane.planeSpace, ref);
+    if (!pose) continue;
+    removeWall(plane);
+    addWall(plane, pose);
+  }
+}
+
+// Abstand bis zur nächsten echten Wand in Blickrichtung (auf Hüfthöhe), sonst Infinity
+const wallRay = new THREE.Raycaster();
+function distanceToWall(from, dir) {
+  if (wallGroup.children.length === 0) return Infinity;
+  wallRay.set(from, dir);
+  wallRay.far = 20;
+  const hit = wallRay.intersectObjects(wallGroup.children, false)[0];
+  return hit ? hit.distance : Infinity;
 }
 
 // ---- Live-Messung des Bodens per Hit-Test (Quest 3: Tiefensensor) ----
@@ -369,7 +460,10 @@ function spawnWall(headPos, forward) {
   if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
   f.normalize();
   const right = new THREE.Vector3().crossVectors(f, new THREE.Vector3(0, 1, 0)).normalize();
-  const origin = headPos.clone().setY(floorY).addScaledVector(f, CFG.wallDistance);
+  // Steht eine echte Wand näher als wallDistance, die Mauer davor aufbauen (mind. 0,6 m vor dir)
+  const toWall = distanceToWall(headPos.clone().setY(floorY + 0.5), f);
+  const dist = Math.max(0.6, Math.min(CFG.wallDistance, toWall - 0.5));
+  const origin = headPos.clone().setY(floorY).addScaledVector(f, dist);
   const yaw = Math.atan2(f.x, f.z);
   const s = CFG.blockSize;
 
@@ -530,6 +624,7 @@ function updateStick(controller, dt, now) {
   if (buttonB && !ud.prevB) {
     hud.mesh.visible = !hud.mesh.visible;
     marker.visible = hud.mesh.visible;
+    wallGroup.visible = hud.mesh.visible;
   }
   ud.prevB = buttonB;
 
@@ -765,6 +860,7 @@ let sessionStart = 0;
 renderer.xr.addEventListener('sessionstart', () => {
   floorSource = 'none';
   planeFloorY = null;
+  clearWalls();
   floorPlaneSeen = false;
   planeCount = -1;
   setFloor(0);
@@ -791,6 +887,7 @@ renderer.setAnimationLoop((time, frame) => {
 
   detectFloor(frame);
   measureFloorByHitTest(frame);
+  updateWalls(frame);
 
   // Mauer erst aufbauen, wenn der Boden gemessen wurde (spätestens nach 3 Sekunden)
   if (waitingForSpawn) {
