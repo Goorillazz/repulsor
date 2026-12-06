@@ -27,14 +27,17 @@
   <p>Linker Trigger halten: ansaugen · Rechter Trigger drücken: Druckwelle · Grip: neue Mauer</p>
   <p>Sticks: links/rechts = Öffnungswinkel, oben/unten = Stärke</p>
   <p>Blöcke schweben? Controller auf den Boden halten und A oder X drücken.</p>
-  <p>B oder Y: Diagnose-Anzeige ein/aus</p>
+  <p>B oder Y kurz drücken: Diagnose-Anzeige ein/aus</p>
   <p>Stick hineindrücken: Waffe wechseln (Druckwelle → Ansaugen → Laser → Pistole → Schwert)</p>
+  <p>B oder Y 1 Sekunde halten: Spielmodus wechseln (Sandkasten → Endlos → Wellen)</p>
+  <p>Sandkasten: A oder X mit erhobener Hand ruft einen Gegner</p>
 </div>
 
 <script type="module">
 import * as THREE from 'three';
 import { ARButton } from 'three/addons/webxr/ARButton.js';
 import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import * as CANNON from 'cannon-es';
 
 // ================= Einstellungen (zum Herumspielen) =================
@@ -78,19 +81,21 @@ const CFG = {
   // Waffen (Stick hineindrücken = nächste Waffe)
   laser: {
     range: 8,         // Reichweite (Meter)
-    dps: 2.5,         // Schaden pro Sekunde (ein ganzer Block hat 1 Lebenspunkt)
+    dps: 7,           // Schaden pro Sekunde (ein ganzer Block hat 1 Lebenspunkt → ca. 0,15 s)
   },
   pistol: {
     speed: 30,        // Geschossgeschwindigkeit (m/s)
     cooldown: 0.16,   // Abstand zwischen zwei Schüssen bei gehaltenem Trigger (Sekunden)
-    damage: 0.55,     // Schaden pro Treffer
-    impulse: 1.5,     // Wucht des Treffers
+    damage: 1,        // Schaden pro Treffer (1 = ein Schuss zerlegt einen ganzen Block)
+    impulse: 2.5,     // Wucht des Treffers
     range: 25,        // danach verschwindet das Geschoss (Meter)
   },
   sword: {
     length: 0.9,      // Klingenlänge (Meter)
     minSpeed: 1.5,    // ab dieser Schwunggeschwindigkeit schneidet die Klinge (m/s), darunter schiebt sie nur
     damage: 1,        // Schaden bei minSpeed, steigt mit der Geschwindigkeit
+    offset: 0.09,     // die Klinge beginnt so weit über der Hand (oberhalb des Controller-Rings, Meter)
+    tilt: 0,          // Neigung der Klinge nach vorne (+) oder hinten (-) in Radiant, falls sie schief sitzt
   },
   debris: {
     maxObjects: 160,      // mehr Teile gleichzeitig nicht – sonst verschwinden die ältesten Trümmer
@@ -207,7 +212,7 @@ function updateHud(now) {
     `Boden: ${floorSource}  y = ${floorY.toFixed(2)} m   Flächen: ${planeCount < 0 ? 'keine Raumdaten' : planeCount}${floorPlaneSeen ? ' (Boden erkannt)' : ''}`,
     `Wände: ${walls.size}   Scan ${planeFloorY === null ? '–' : planeFloorY.toFixed(2)}  Tiefe ${hitFloorY === null ? '–' : hitFloorY.toFixed(2)} (${hitSamples.length})  Begr. 0.00`,
     `Kopf: x ${headPos.x.toFixed(2)}  y ${headPos.y.toFixed(2)}  z ${headPos.z.toFixed(2)}   Abstand Ring: ${toMarker.toFixed(2)} m`,
-    `Blöcke: ${objects.length}   max. bewegt: ${maxMoved.toFixed(2)} m   unter Boden: ${belowFloor}`,
+    `Blöcke: ${objects.length}  Gegner: ${enemies.length}   max. bewegt: ${maxMoved.toFixed(2)} m   unter Boden: ${belowFloor}`,
   ];
   const ctx = hud.canvas.getContext('2d');
   ctx.clearRect(0, 0, 640, 260);
@@ -646,11 +651,27 @@ function updateSparks(dt) {
 // ---- Strahlen gegen Objekte und Umgebung ----
 const objRay = new THREE.Raycaster();
 function raycastObjects(origin, dir, far) {
-  if (objects.length === 0) return null;
+  const meshes = objects.map(o => o.mesh);
+  for (const e of enemies) meshes.push(...e.hitMeshes);
+  if (meshes.length === 0) return null;
   objRay.set(origin, dir);
   objRay.far = far;
-  const hit = objRay.intersectObjects(objects.map(o => o.mesh), false)[0];
-  return hit ? { o: hit.object.userData.obj, point: hit.point, distance: hit.distance } : null;
+  const hit = objRay.intersectObjects(meshes, false)[0];
+  if (!hit) return null;
+  const o = hit.object.userData.obj, enemy = hit.object.userData.enemy;
+  return { o, enemy, color: (o ?? enemy).color, point: hit.point, distance: hit.distance };
+}
+
+// Treffer auf Klotz oder Gegner: Wucht + Schaden
+const strikeDir = new THREE.Vector3();
+function strike(hit, amount, dir, cutNormal, impulse) {
+  if (hit.enemy) {
+    hit.enemy.knock(strikeDir.copy(dir).multiplyScalar(impulse * 0.5));
+    damageEnemy(hit.enemy, amount, hit.point, dir, cutNormal);
+  } else {
+    impulseAt(hit.o.body, dir, impulse * Math.min(1, hit.o.body.mass), hit.point);
+    damageObject(hit.o, amount, hit.point, dir, cutNormal);
+  }
 }
 
 // Abstand bis zur nächsten echten Wand oder zum Boden (höchstens far)
@@ -832,21 +853,41 @@ function updateStick(controller, dt, now) {
 
   // A- bzw. X-Taste: Controller auf den Boden halten und drücken = Boden hier festlegen
   const buttonA = ud.inputSource?.gamepad?.buttons?.[4]?.pressed ?? false;
+  // Mit erhobener Hand (im Sandkasten): einen Gegner rufen
   if (buttonA && !ud.prevA) {
     ud.grip.getWorldPosition(gripPos);
-    setFloor(gripPos.y - 0.03); // der Controller-Ring liegt ein paar Zentimeter über dem Boden
-    floorSource = 'manual';
-    respawnInFront();
-    haptic(controller, 1.0, 150);
-    ud.showUntil = now + S.labelSeconds;
-    ud.labelOverride = 'Boden gesetzt';
-    ud.labelColor = 0xffffff;
+    camera.getWorldPosition(headPos);
+    if (gripPos.y < headPos.y - 0.9) {
+      setFloor(gripPos.y - 0.03); // der Controller-Ring liegt ein paar Zentimeter über dem Boden
+      floorSource = 'manual';
+      respawnInFront();
+      haptic(controller, 1.0, 150);
+      ud.showUntil = now + S.labelSeconds;
+      ud.labelOverride = 'Boden gesetzt';
+      ud.labelColor = 0xffffff;
+    } else if (game.mode === 'sandbox') {
+      const type = ENEMY_TYPES[game.sandboxType];
+      game.sandboxType = (game.sandboxType + 1) % ENEMY_TYPES.length;
+      spawnEnemy(type);
+      haptic(controller, 0.5, 60);
+      ud.showUntil = now + S.labelSeconds;
+      ud.labelOverride = ENEMY_NAMES[type];
+      ud.labelColor = 0xffd36e;
+    } else if (game.state === 'over') {
+      startGame();
+    }
   }
   ud.prevA = buttonA;
 
   // B- bzw. Y-Taste: Diagnose-Anzeige ein/aus
   const buttonB = ud.inputSource?.gamepad?.buttons?.[5]?.pressed ?? false;
-  if (buttonB && !ud.prevB) {
+  if (buttonB && !ud.prevB) { ud.bDown = now; ud.bLong = false; }
+  if (buttonB && !ud.bLong && now - ud.bDown > 0.8) { // lang gehalten: nächster Spielmodus
+    ud.bLong = true;
+    setGameMode(GAME_MODES[(GAME_MODES.indexOf(game.mode) + 1) % GAME_MODES.length]);
+    haptic(controller, 0.8, 120);
+  }
+  if (!buttonB && ud.prevB && !ud.bLong) { // kurz gedrückt: Diagnose-Anzeige
     hud.mesh.visible = !hud.mesh.visible;
     marker.visible = hud.mesh.visible;
     wallGroup.visible = hud.mesh.visible;
@@ -924,6 +965,22 @@ function updateWaves(dt) {
       );
       body.wakeUp();
       body.applyImpulse(impulse, offset);
+    }
+
+    // Gegner: wegstoßen und etwas Schaden; Seifenblasen werden zurückgepustet
+    for (const e of [...enemies]) {
+      if (e.dead || w.hit.has(e)) continue;
+      e.center(toObj).sub(w.origin);
+      const dist = toObj.length();
+      if (dist > w.radius || dist > P.range || dist < 1e-3) continue;
+      const angle = w.dir.angleTo(toObj);
+      if (angle > w.angle) continue;
+      w.hit.add(e);
+      const falloff = (1 - 0.7 * dist / P.range) * (1 - 0.5 * angle / w.angle);
+      toObj.normalize();
+      if (e.onWave) { e.onWave(toObj.clone()); continue; }
+      e.knock(toObj.clone().multiplyScalar(w.force * falloff * 0.6).add(new THREE.Vector3(0, 0.5, 0)));
+      damageEnemy(e, 0.34 * w.force / P.force * falloff, null, toObj.clone(), null);
     }
 
     // Sichtbare Wellenfront: ein Ring, der wächst und verblasst
@@ -1009,6 +1066,15 @@ function updatePull(controller, dt, time, adjusting) {
     hits++;
   }
 
+  // Gegner im Kegel werden zur Hand gezogen
+  for (const e of enemies) {
+    e.center(toObj).sub(handPos);
+    const dist = toObj.length();
+    if (dist > P.range || dist < 0.3 || handDir.angleTo(toObj) > ud.angle) continue;
+    e.knock(toObj.multiplyScalar(-P.accel * ud.power * 0.25 * dt / dist));
+    hits++;
+  }
+
   // leichtes, gleichmäßiges Vibrieren
   if (time - ud.lastPulse > 60) {
     ud.lastPulse = time;
@@ -1059,8 +1125,13 @@ function makeWeapons() {
   gun.add(barrel, handle, sight, muzzle);
   pistol.add(gun);
 
-  // --- Schwert: Klinge, Parierstange, Griff, Knauf ---
+  // --- Schwert: Klinge und Parierstange. Der Controller selbst ist der Griff:
+  // das Schwert hängt am Griff-Koordinatensystem (gripSpace), dessen -Z entlang der Faust nach oben zeigt.
   const sword = new THREE.Group();
+  sword.rotation.x = CFG.sword.tilt;
+  const swordModel = new THREE.Group();
+  swordModel.position.z = -CFG.sword.offset;
+  sword.add(swordModel);
   const L = CFG.sword.length;
   const steel = new THREE.MeshStandardMaterial({ color: 0xdfe6ee, metalness: 0.35, roughness: 0.25, emissive: 0x1a2a3a });
   const bladeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.006, L - 0.08), steel);
@@ -1075,14 +1146,8 @@ function makeWeapons() {
   edge.position.z = bladeMesh.position.z - 0.02;
   const guard = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.024, 0.026), new THREE.MeshStandardMaterial({ color: 0xc9a04a, metalness: 0.6, roughness: 0.3 }));
   guard.position.z = -0.008;
-  const gripGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.13, 12);
-  gripGeo.rotateX(Math.PI / 2);
-  const swordGrip = new THREE.Mesh(gripGeo, new THREE.MeshStandardMaterial({ color: 0x4a2e1c, roughness: 0.8 }));
-  swordGrip.position.z = 0.06;
-  const pommel = new THREE.Mesh(new THREE.SphereGeometry(0.02, 12, 8), guard.material);
-  pommel.position.z = 0.13;
   [bladeMesh, tip, edge].forEach(m => { m.frustumCulled = false; });
-  sword.add(bladeMesh, tip, edge, guard, swordGrip, pommel);
+  swordModel.add(bladeMesh, tip, edge, guard);
 
   laser.visible = pistol.visible = sword.visible = false;
   return {
@@ -1131,9 +1196,8 @@ function updateLaser(controller, dt, time) {
   let hitting = false;
   if (hit) {
     hitting = true;
-    impulseAt(hit.o.body, handDir, 0.5 * dt * hit.o.body.mass, hit.point);
-    damageObject(hit.o, CFG.laser.dps * dt, hit.point, handDir, cutNormal);
-    emitSparks(hit.point, hit.o.color, 3, 1.5, handDir.clone().negate());
+    strike(hit, CFG.laser.dps * dt, handDir, cutNormal, 0.5 * dt);
+    emitSparks(hit.point, hit.color, 3, 1.5, handDir.clone().negate());
     emitSparks(hit.point, LASER_COLOR, 2, 1.2);
   } else if (len < CFG.laser.range - 0.01) {
     emitSparks(L.dot.position, LASER_COLOR, 1, 0.8);
@@ -1181,9 +1245,8 @@ function updateBullets(dt) {
     const envDist = environmentDistance(b.pos, b.dir, step);
     const hit = raycastObjects(b.pos, b.dir, envDist);
     if (hit) {
-      impulseAt(hit.o.body, b.dir, P.impulse * Math.min(1, hit.o.body.mass), hit.point);
-      damageObject(hit.o, P.damage, hit.point, b.dir, null);
-      emitSparks(hit.point, hit.o.color, 10, 2, b.dir.clone().negate());
+      strike(hit, P.damage, b.dir, null, P.impulse);
+      emitSparks(hit.point, hit.color, 10, 2, b.dir.clone().negate());
       removeBullet(i);
       continue;
     }
@@ -1228,9 +1291,9 @@ const objCenter = new THREE.Vector3();
 function updateSword(controller, dt, time) {
   const ud = controller.userData;
   const S = ud.weapons.sword;
-  controller.updateMatrixWorld();
-  bladeBase.set(0, 0, -0.03).applyMatrix4(controller.matrixWorld);
-  bladeTip.set(0, 0, -CFG.sword.length - 0.02).applyMatrix4(controller.matrixWorld);
+  S.group.updateWorldMatrix(true, false);
+  bladeBase.set(0, 0, -CFG.sword.offset - 0.03).applyMatrix4(S.group.matrixWorld);
+  bladeTip.set(0, 0, -CFG.sword.offset - CFG.sword.length - 0.02).applyMatrix4(S.group.matrixWorld);
   if (!S.hasPrev || dt <= 0) {
     S.prevBase.copy(bladeBase);
     S.prevTip.copy(bladeTip);
@@ -1284,11 +1347,997 @@ function updateSword(controller, dt, time) {
       contact = Math.max(contact, 0.3);
     }
   }
+  for (const e of [...enemies]) {
+    if (e.dead) continue;
+    e.center(objCenter);
+    const t = THREE.MathUtils.clamp(objCenter.clone().sub(bladeBase).dot(bladeDir), 0, bladeLen);
+    closest.copy(bladeBase).addScaledVector(bladeDir, t);
+    if (closest.distanceTo(objCenter) > e.radius + 0.02) continue;
+    pointVel.lerpVectors(baseVel, tipVel, t / bladeLen);
+    const speed = pointVel.length();
+    if (speed >= CFG.sword.minSpeed) {
+      if (nowSec < e.swordUntil) continue; // ein Hieb trifft nur einmal
+      e.swordUntil = nowSec + 0.3;
+      cutNormal.crossVectors(bladeDir, pointVel).normalize();
+      const swingDir = pointVel.clone().normalize();
+      e.knock(swingDir.clone().multiplyScalar(Math.min(speed, 6) * 0.3));
+      emitSparks(closest, 0xffffff, 8, 2, swingDir);
+      damageEnemy(e, CFG.sword.damage * speed / CFG.sword.minSpeed, closest, swingDir, cutNormal);
+      contact = 1;
+    } else {
+      awayDir.copy(objCenter).sub(closest).setY(0);
+      if (awayDir.lengthSq() > 1e-8) e.knock(awayDir.normalize().multiplyScalar(2 * dt));
+      contact = Math.max(contact, 0.3);
+    }
+  }
+
   if (contact >= 1) haptic(controller, 1, 80);
   else if (contact > 0 && time - ud.lastPulse > 80) {
     ud.lastPulse = time;
     haptic(controller, 0.25, 40);
   }
+}
+
+// ================= Gegner =================
+// Alle Gegner sind niedlich: Kulleraugen, Lächeln, Pastellfarben. Jeder kann von jeder Waffe getroffen werden.
+const ENEMY_TYPES = ['slime', 'drone', 'golem', 'ufo'];
+const ENEMY_NAMES = { slime: 'Glibber-Würfel', drone: 'Blubber-Drohne', golem: 'Klötzchen-Golem', ufo: 'Wand-Ufo' };
+const enemies = [];
+const portals = [];
+const playerPos = new THREE.Vector3();
+const WHITE = new THREE.Color(0xffffff);
+const eTmp = new THREE.Vector3();
+const eTmp2 = new THREE.Vector3();
+
+// ---- gemeinsame Bauteile ----
+const shared = (m) => { m.userData.shared = true; return m; };
+const eyeWhiteMat = shared(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 }));
+const eyePupilMat = shared(new THREE.MeshBasicMaterial({ color: 0x1a1a2e }));
+const eyeShineMat = shared(new THREE.MeshBasicMaterial({ color: 0xffffff }));
+const unitSphere = new THREE.SphereGeometry(1, 16, 12);
+const smileGeo = new THREE.TorusGeometry(1, 0.16, 6, 16, Math.PI);
+smileGeo.rotateZ(Math.PI); // Bogen nach unten = Lächeln
+
+function makeFace(eyeSize, spacing, smileSize) {
+  const g = new THREE.Group();
+  for (const side of [-1, 1]) {
+    const white = new THREE.Mesh(unitSphere, eyeWhiteMat);
+    white.scale.setScalar(eyeSize);
+    white.position.x = side * spacing;
+    const pupil = new THREE.Mesh(unitSphere, eyePupilMat);
+    pupil.scale.setScalar(eyeSize * 0.58);
+    pupil.position.set(side * spacing, -eyeSize * 0.05, eyeSize * 0.6);
+    const shine = new THREE.Mesh(unitSphere, eyeShineMat);
+    shine.scale.setScalar(eyeSize * 0.2);
+    shine.position.set(side * spacing + eyeSize * 0.22, eyeSize * 0.22, eyeSize * 1.08);
+    g.add(white, pupil, shine);
+  }
+  if (smileSize) {
+    const smile = new THREE.Mesh(smileGeo, eyePupilMat);
+    smile.scale.setScalar(smileSize);
+    smile.position.set(0, -eyeSize * 1.4, eyeSize * 0.3);
+    g.add(smile);
+  }
+  return g;
+}
+
+function confetti(pos) {
+  for (const c of COLORS) emitSparks(pos, c, 6, 2.5);
+}
+
+function horizontalToPlayer(from, out) {
+  out.set(playerPos.x - from.x, 0, playerPos.z - from.z);
+  const d = out.length();
+  if (d > 1e-4) out.divideScalar(d);
+  return d;
+}
+
+class Enemy {
+  constructor(type, hp) {
+    this.type = type;
+    this.hp = this.maxHp = hp;
+    this.dead = false;
+    this.minor = false;      // Seifenblasen zählen nicht als richtige Gegner
+    this.immuneUntil = nowSec + 0.2;
+    this.swordUntil = 0;
+    this.flash = 0;
+    this.points = 100;
+    this.radius = 0.2;
+    this.color = 0xffffff;
+    this.vel = new THREE.Vector3(); // Rückstoß durch Treffer (klingt ab)
+    this.group = new THREE.Group();
+    this.hitMeshes = [];
+    this.flashMats = [];
+    scene.add(this.group);
+    enemies.push(this);
+  }
+  addHit(mesh) {
+    mesh.userData.enemy = this;
+    mesh.frustumCulled = false;
+    this.hitMeshes.push(mesh);
+    return mesh;
+  }
+  flashMat(mat) {
+    this.flashMats.push({ mat, base: mat.emissive.clone() });
+    return mat;
+  }
+  center(out) { return out.copy(this.group.position); }
+  knock(v) { this.vel.add(v); }
+  updateFlash(dt) {
+    this.flash = Math.max(0, this.flash - dt * 6);
+    for (const { mat, base } of this.flashMats) mat.emissive.copy(base).lerp(WHITE, this.flash * 0.8);
+  }
+  onRemove() {}
+  remove() {
+    if (this.dead) return;
+    this.dead = true;
+    this.onRemove();
+    const i = enemies.indexOf(this);
+    if (i >= 0) enemies.splice(i, 1);
+    scene.remove(this.group);
+    this.group.traverse(o => { if (o.material && !o.material.userData.shared) o.material.dispose(); });
+  }
+  // Zerbrechen in echte Physik-Klötze (Trümmer)
+  debris(parts, dir) {
+    makeRoom(parts.length);
+    const density = 1 / CFG.blockSize ** 3;
+    for (const p of parts) {
+      const v = this.vel.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.8 + 0.4, Math.random() - 0.5).multiplyScalar(2));
+      if (dir) v.addScaledVector(dir, 1.5);
+      makeObject({
+        kind: 'box', half: p.half, pos: p.pos, quat: p.quat ?? new THREE.Quaternion(), color: p.color,
+        mass: Math.max(0.02, density * 8 * p.half.x * p.half.y * p.half.z), gen: 1, velocity: v,
+        angularVelocity: new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(8),
+      });
+    }
+  }
+  kill(point, dir, cutNormal, byPlayer) {
+    if (byPlayer) addScore(this.points);
+    emitSparks(this.center(eTmp), this.color, 20, 2.5);
+    this.remove();
+  }
+}
+
+function damageEnemy(e, amount, point, dir, cutNormal) {
+  if (e.dead || nowSec < e.immuneUntil) return;
+  e.hp -= amount;
+  e.flash = 1;
+  if (e.hp <= 0) e.kill(point, dir, cutNormal, true);
+}
+
+// ---- Glibber-Würfel: hüpfen auf dich zu und teilen sich bei Treffern ----
+const SLIME_SIZES = [0.32, 0.22, 0.15];
+const SLIME_HP = [1, 0.6, 0.35];
+const SLIME_COLORS = [0x7ee081, 0xff9ad5, 0x8fd3ff, 0xffd36e, 0xc5a3ff];
+const slimeGeo = new RoundedBoxGeometry(1, 1, 1, 3, 0.25);
+
+class Slime extends Enemy {
+  constructor(pos, gen = 0, color) {
+    super('slime', SLIME_HP[gen]);
+    this.gen = gen;
+    this.size = SLIME_SIZES[gen];
+    this.color = color ?? SLIME_COLORS[Math.floor(Math.random() * SLIME_COLORS.length)];
+    this.points = [50, 75, 100][gen];
+    this.radius = this.size * 0.6;
+    const mat = this.flashMat(new THREE.MeshStandardMaterial({
+      color: this.color, roughness: 0.15, transparent: true, opacity: 0.85,
+      emissive: new THREE.Color(this.color).multiplyScalar(0.18),
+    }));
+    this.jellyGroup = new THREE.Group();
+    const jelly = this.addHit(new THREE.Mesh(slimeGeo, mat));
+    jelly.scale.setScalar(this.size);
+    jelly.castShadow = true;
+    const face = makeFace(this.size * 0.11, this.size * 0.2, this.size * 0.08);
+    face.position.set(0, this.size * 0.1, this.size * 0.5);
+    this.jellyGroup.add(jelly, face);
+    this.group.add(this.jellyGroup);
+
+    const h = this.size / 2;
+    this.body = new CANNON.Body({
+      mass: 0.6 * this.size / 0.32, shape: new CANNON.Box(new CANNON.Vec3(h, h, h)),
+      fixedRotation: true, linearDamping: 0.1,
+    });
+    this.body.position.set(pos.x, Math.max(pos.y, floorY + h + 0.01), pos.z);
+    world.addBody(this.body);
+    this.group.position.copy(this.body.position);
+    this.hopAt = nowSec + 0.6 + Math.random();
+    this.lastHop = 0;
+    this.squash = 0;
+    this.wasGrounded = false;
+  }
+  center(out) { return out.set(this.body.position.x, this.body.position.y, this.body.position.z); }
+  knock(v) {
+    this.body.velocity.x += v.x; this.body.velocity.y += v.y; this.body.velocity.z += v.z;
+    this.body.wakeUp();
+  }
+  update(dt) {
+    const b = this.body;
+    const h = this.size / 2;
+    if (b.position.y < floorY - 0.3) { b.position.y = floorY + h + 0.05; b.velocity.set(0, 0, 0); }
+    const grounded = Math.abs(b.velocity.y) < 0.25 && nowSec - this.lastHop > 0.5;
+    if (grounded && !this.wasGrounded) this.squash = 0.35; // Landung: platt drücken
+    this.wasGrounded = grounded;
+
+    const dist = horizontalToPlayer(b.position, eTmp);
+    if (grounded && nowSec >= this.hopAt) {
+      const sp = (0.9 + this.gen * 0.25) * game.speed * Math.min(1, dist / 1.2 + 0.3);
+      b.velocity.set(eTmp.x * sp, 2.4 + Math.random() * 0.6, eTmp.z * sp);
+      b.wakeUp();
+      this.lastHop = nowSec;
+      this.hopAt = nowSec + (1.0 + Math.random() * 0.8) / game.speed;
+      this.squash = -0.25; // Absprung: in die Länge ziehen
+    }
+    this.squash *= Math.max(0, 1 - dt * 7);
+    const s = this.squash;
+    this.jellyGroup.scale.set(1 + s * 0.5, 1 - s, 1 + s * 0.5);
+    this.jellyGroup.position.y = -h * s;
+    this.group.position.set(b.position.x, b.position.y, b.position.z);
+    this.group.rotation.y = Math.atan2(eTmp.x, eTmp.z);
+
+    if (dist < 0.35 + this.radius * 0.5) { // hat dich erreicht
+      playerHit(this);
+      confetti(this.group.position);
+      this.remove();
+    }
+  }
+  onRemove() { world.removeBody(this.body); }
+  kill(point, dir, cutNormal, byPlayer) {
+    if (byPlayer) addScore(this.points);
+    const c = this.center(new THREE.Vector3());
+    emitSparks(c, this.color, 20, 2.2);
+    this.remove();
+    if (this.gen >= 2) { confetti(c); return; }
+    // in zwei kleinere Glibber teilen – quer zur Schnittrichtung auseinander
+    const side = new THREE.Vector3();
+    if (cutNormal && Math.hypot(cutNormal.x, cutNormal.z) > 0.2) side.set(cutNormal.x, 0, cutNormal.z).normalize();
+    else side.set(Math.random() - 0.5, 0, Math.random() - 0.5).normalize();
+    for (const sgn of [-1, 1]) {
+      const child = new Slime(c.clone().addScaledVector(side, sgn * this.size * 0.3), this.gen + 1, this.color);
+      child.immuneUntil = nowSec + 0.3;
+      child.body.velocity.set(side.x * sgn * 1.5, 2, side.z * sgn * 1.5);
+      child.hopAt = nowSec + 0.8 + Math.random() * 0.5;
+    }
+  }
+}
+
+// ---- Blubber-Drohne: schwebt um dich herum und pustet langsame Seifenblasen ----
+const droneShellGeo = new THREE.SphereGeometry(0.12, 24, 16);
+droneShellGeo.scale(1, 1, 0.85);
+const droneScreenGeo = new THREE.CircleGeometry(0.072, 24);
+const droneRingGeo = new THREE.TorusGeometry(0.09, 0.008, 6, 28);
+droneRingGeo.rotateX(Math.PI / 2);
+const droneBladeGeo = new THREE.BoxGeometry(0.17, 0.004, 0.025);
+const droneFaceMat = shared(new THREE.MeshBasicMaterial({ map: (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#16213e';
+  ctx.beginPath(); ctx.arc(64, 64, 64, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#7df9ff';
+  ctx.beginPath(); ctx.ellipse(42, 56, 11, 15, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(86, 56, 11, 15, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#7df9ff'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(64, 78, 16, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,140,180,0.6)';
+  ctx.beginPath(); ctx.arc(26, 82, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(102, 82, 8, 0, Math.PI * 2); ctx.fill();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})() }));
+const DRONE_COLORS = [0xf4f6ff, 0xffe3f1, 0xe3fff1, 0xfff6d6];
+
+class Drone extends Enemy {
+  constructor(pos) {
+    super('drone', 1.5);
+    this.points = 150;
+    this.radius = 0.15;
+    this.color = DRONE_COLORS[Math.floor(Math.random() * DRONE_COLORS.length)];
+    const shell = this.addHit(new THREE.Mesh(droneShellGeo, this.flashMat(
+      new THREE.MeshStandardMaterial({ color: this.color, roughness: 0.35, emissive: 0x202030 }))));
+    shell.castShadow = true;
+    const screen = this.addHit(new THREE.Mesh(droneScreenGeo, droneFaceMat));
+    screen.position.z = 0.104;
+    this.rotor = new THREE.Group();
+    const ring = new THREE.Mesh(droneRingGeo, new THREE.MeshStandardMaterial({ color: 0x8fd3ff, roughness: 0.4 }));
+    const blades = new THREE.Mesh(droneBladeGeo, new THREE.MeshStandardMaterial({ color: 0x555a66 }));
+    this.rotor.add(ring, blades);
+    this.rotor.position.y = 0.13;
+    const antenna = new THREE.Mesh(unitSphere, new THREE.MeshBasicMaterial({ color: 0xff8fd8 }));
+    antenna.scale.setScalar(0.015);
+    antenna.position.set(0.06, 0.12, 0);
+    this.body3d = new THREE.Group();
+    this.body3d.add(shell, screen, this.rotor, antenna);
+    this.group.add(this.body3d);
+    this.group.position.copy(pos);
+    this.move = new THREE.Vector3();
+    this.baseAngle = Math.atan2(pos.x - playerPos.x, pos.z - playerPos.z);
+    this.orbit = 1.8 + Math.random() * 0.7;
+    this.height = Math.random() * 0.4 - 0.1;
+    this.phase = Math.random() * 10;
+    this.shootAt = nowSec + 2.5 + Math.random() * 2;
+  }
+  update(dt) {
+    const p = this.group.position;
+    // pendelt vor dir hin und her, auf Kopfhöhe
+    const a = this.baseAngle + Math.sin(nowSec * 0.3 + this.phase) * 0.9;
+    eTmp.set(Math.sin(a), 0, Math.cos(a));
+    const r = Math.min(this.orbit, distanceToWall(playerPos, eTmp) - 0.4);
+    eTmp2.copy(playerPos).addScaledVector(eTmp, Math.max(1.0, r));
+    eTmp2.y = playerPos.y + this.height + Math.sin(nowSec * 1.3 + this.phase) * 0.08;
+    eTmp2.sub(p);
+    const d = eTmp2.length();
+    eTmp2.setLength(Math.min(1.2 * game.speed, d * 1.5));
+    this.move.lerp(eTmp2, Math.min(1, dt * 2));
+    p.addScaledVector(this.move, dt).addScaledVector(this.vel, dt);
+    this.vel.multiplyScalar(Math.max(0, 1 - dt * 2.5));
+    p.y = Math.max(p.y, floorY + 0.3);
+    this.group.lookAt(playerPos);
+    this.rotor.rotation.y += dt * 25;
+    this.body3d.rotation.z = Math.sin(nowSec * 2 + this.phase) * 0.1;
+
+    if (nowSec >= this.shootAt) {
+      this.shootAt = nowSec + (3.5 + Math.random() * 1.5) / game.speed;
+      eTmp.copy(playerPos).sub(p).normalize();
+      new Bubble(p.clone().addScaledVector(eTmp, 0.16), eTmp.clone());
+      this.vel.addScaledVector(eTmp, -0.3); // kleiner Rückstoß
+    }
+  }
+  kill(point, dir, cutNormal, byPlayer) {
+    if (byPlayer) addScore(this.points);
+    const p = this.group.position.clone();
+    emitSparks(p, 0x7df9ff, 20, 2.5);
+    const parts = [];
+    for (let k = 0; k < 4; k++) {
+      parts.push({
+        half: new THREE.Vector3(0.035, 0.035, 0.035),
+        pos: p.clone().add(new THREE.Vector3((k & 1) - 0.5, (k >> 1) - 0.5, 0).multiplyScalar(0.09)),
+        color: k === 3 ? 0x16213e : this.color,
+      });
+    }
+    this.debris(parts, dir);
+    this.remove();
+  }
+}
+
+// ---- Seifenblase (von der Drohne): platzt an dir, Druckwelle pustet sie zurück ----
+const bubbleGeo = new THREE.SphereGeometry(0.07, 20, 14);
+const bubbleShineGeo = new THREE.SphereGeometry(0.018, 8, 6);
+
+class Bubble extends Enemy {
+  constructor(pos, dir) {
+    super('bubble', 0.01);
+    this.minor = true;
+    this.points = 10;
+    this.radius = 0.08;
+    this.color = 0xbfefff;
+    this.immuneUntil = 0;
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xbfefff, roughness: 0.05, metalness: 0.2, transparent: true, opacity: 0.35,
+      emissive: 0x335566, depthWrite: false,
+    });
+    const ball = this.addHit(new THREE.Mesh(bubbleGeo, mat));
+    const shine = new THREE.Mesh(bubbleShineGeo, additiveMaterial(0xffffff, 0.7));
+    shine.position.set(0.03, 0.035, 0.04);
+    this.group.add(ball, shine);
+    this.group.position.copy(pos);
+    this.dir = dir;
+    this.speed = 0.9 * game.speed;
+    this.reflected = false;
+    this.life = 12;
+  }
+  update(dt) {
+    const p = this.group.position;
+    if (!this.reflected) { // folgt dir ganz langsam
+      eTmp.copy(playerPos).sub(p).normalize();
+      this.dir.lerp(eTmp, Math.min(1, dt * 0.6)).normalize();
+    }
+    p.addScaledVector(this.dir, this.speed * dt).addScaledVector(this.vel, dt);
+    this.vel.multiplyScalar(Math.max(0, 1 - dt * 2));
+    const wobble = 1 + Math.sin(nowSec * 9 + this.life) * 0.06;
+    this.group.scale.set(wobble, 2 - wobble, wobble);
+    this.life -= dt;
+    if (!this.reflected && p.distanceTo(playerPos) < 0.22) {
+      playerHit(this);
+      this.kill(null, null, null, false);
+    } else if (this.life <= 0 || p.y < floorY + 0.05) {
+      this.kill(null, null, null, false);
+    }
+  }
+  onWave(dir) { // Druckwelle pustet die Blase zurück
+    this.reflected = true;
+    this.dir.copy(dir);
+    this.speed = 3;
+    this.life = Math.min(this.life, 3);
+  }
+  kill(point, dir, cutNormal, byPlayer) {
+    if (byPlayer) addScore(this.points);
+    emitSparks(this.group.position, 0xbfefff, 12, 1.5);
+    this.remove();
+  }
+}
+
+// ---- Klötzchen-Golem: wackelt auf dich zu und zerfällt in seine Einzelklötze ----
+const golemGeo = new THREE.BoxGeometry(1, 1, 1);
+
+class Golem extends Enemy {
+  constructor(pos) {
+    super('golem', 1);
+    this.points = 100;
+    this.radius = 0.24;
+    const pick = () => COLORS[Math.floor(Math.random() * COLORS.length)];
+    const torsoColor = pick(), headColor = pick(), limbColor = pick();
+    this.color = torsoColor;
+    this.parts = [];
+    const part = (parent, size, pos, color) => {
+      const m = this.addHit(new THREE.Mesh(golemGeo, this.flashMat(
+        new THREE.MeshStandardMaterial({ color, roughness: 0.5, metalness: 0.1 }))));
+      m.scale.set(size[0], size[1], size[2]);
+      m.position.set(pos[0], pos[1], pos[2]);
+      m.castShadow = true;
+      parent.add(m);
+      this.parts.push({ mesh: m, color });
+      return m;
+    };
+    this.bodyGroup = new THREE.Group(); // wippt beim Laufen
+    const pivot = (x, y) => { const g = new THREE.Group(); g.position.set(x, y, 0); return g; };
+    this.legL = pivot(-0.055, 0.14); this.legR = pivot(0.055, 0.14);
+    part(this.legL, [0.08, 0.14, 0.09], [0, -0.07, 0], limbColor);
+    part(this.legR, [0.08, 0.14, 0.09], [0, -0.07, 0], limbColor);
+    part(this.bodyGroup, [0.2, 0.18, 0.13], [0, 0.23, 0], torsoColor);
+    this.armL = pivot(-0.135, 0.31); this.armR = pivot(0.135, 0.31);
+    part(this.armL, [0.06, 0.15, 0.07], [0, -0.075, 0], limbColor);
+    part(this.armR, [0.06, 0.15, 0.07], [0, -0.075, 0], limbColor);
+    part(this.bodyGroup, [0.15, 0.14, 0.14], [0, 0.395, 0], headColor);
+    const face = makeFace(0.022, 0.035, 0.018);
+    face.position.set(0, 0.405, 0.075);
+    this.bodyGroup.add(this.armL, this.armR, face);
+    this.group.add(this.legL, this.legR, this.bodyGroup);
+
+    // Unsichtbarer, kinematischer Körper: der Golem schiebt Klötze beiseite
+    this.body = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC, shape: new CANNON.Box(new CANNON.Vec3(0.12, 0.24, 0.08)) });
+    this.body.position.set(pos.x, floorY + 0.24, pos.z);
+    world.addBody(this.body);
+    this.group.position.set(pos.x, floorY, pos.z);
+    this.phase = Math.random() * 6;
+  }
+  center(out) { return out.set(this.body.position.x, floorY + 0.25, this.body.position.z); }
+  knock(v) {
+    this.vel.x += v.x; this.vel.z += v.z;
+    if (Math.hypot(v.x, v.z) > 3.5) this.kill(null, v.clone().normalize(), null, true); // starker Stoß: fällt auseinander
+  }
+  update(dt) {
+    const b = this.body;
+    const dist = horizontalToPlayer(b.position, eTmp);
+    const walk = 0.35 * game.speed;
+    this.vel.multiplyScalar(Math.max(0, 1 - dt * 3));
+    b.velocity.set(eTmp.x * walk + this.vel.x, 0, eTmp.z * walk + this.vel.z);
+    b.position.y = floorY + 0.24;
+    this.group.position.set(b.position.x, floorY, b.position.z);
+    this.group.rotation.y = Math.atan2(eTmp.x, eTmp.z);
+    b.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), this.group.rotation.y);
+
+    this.phase += dt * 7 * game.speed;
+    const sw = Math.sin(this.phase);
+    this.legL.rotation.x = sw * 0.5;
+    this.legR.rotation.x = -sw * 0.5;
+    this.armL.rotation.x = -sw * 0.6;
+    this.armR.rotation.x = sw * 0.6;
+    this.bodyGroup.position.y = Math.abs(sw) * 0.015;
+    this.bodyGroup.rotation.z = sw * 0.07;
+
+    if (dist < 0.45) {
+      playerHit(this);
+      this.kill(null, eTmp.clone().negate(), null, false);
+    }
+  }
+  onRemove() { world.removeBody(this.body); }
+  kill(point, dir, cutNormal, byPlayer) {
+    if (this.dead) return;
+    if (byPlayer) addScore(this.points);
+    emitSparks(this.center(eTmp), 0xffffff, 16, 2);
+    this.group.updateWorldMatrix(true, true);
+    const parts = this.parts.map(({ mesh, color }) => ({
+      half: mesh.scale.clone().multiplyScalar(0.5),
+      pos: mesh.getWorldPosition(new THREE.Vector3()),
+      quat: mesh.getWorldQuaternion(new THREE.Quaternion()),
+      color,
+    }));
+    this.remove();
+    this.debris(parts, dir);
+  }
+}
+
+// ---- Wand-Ufo: kommt aus deiner echten Wand, klaut einen Klotz und will damit zurück ----
+const ufoSaucerGeo = new THREE.SphereGeometry(0.2, 32, 12);
+ufoSaucerGeo.scale(1, 0.28, 1);
+const ufoDomeGeo = new THREE.SphereGeometry(0.09, 20, 10, 0, Math.PI * 2, 0, Math.PI / 2);
+const ufoLightGeo = new THREE.SphereGeometry(0.016, 8, 6);
+const ufoBeamGeo = new THREE.ConeGeometry(0.15, 1, 24, 1, true);
+ufoBeamGeo.translate(0, -0.5, 0); // Spitze am Ufo, Kegel nach unten
+const portalGeo = new THREE.RingGeometry(0.75, 1, 40);
+
+function openPortal(pos, normal) {
+  const mesh = new THREE.Mesh(portalGeo, additiveMaterial(0xb388ff, 0.8));
+  mesh.position.copy(pos);
+  mesh.lookAt(eTmp.copy(pos).add(normal));
+  mesh.scale.setScalar(0.001);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+  const portal = { mesh, goal: 0.35, closing: false };
+  portals.push(portal);
+  return portal;
+}
+
+function updatePortals(dt) {
+  for (let i = portals.length - 1; i >= 0; i--) {
+    const p = portals[i];
+    const s = THREE.MathUtils.lerp(p.mesh.scale.x, p.goal, Math.min(1, dt * 5));
+    p.mesh.scale.setScalar(Math.max(0.001, s));
+    p.mesh.rotation.z += dt * 2;
+    if (p.closing && s < 0.01) {
+      scene.remove(p.mesh);
+      p.mesh.material.dispose();
+      portals.splice(i, 1);
+    }
+  }
+}
+
+function pickUfoTarget() {
+  let c = objects.filter(o => !o.dead && !o.stolenBy && o.gen === 0);
+  if (!c.length) c = objects.filter(o => !o.dead && !o.stolenBy);
+  if (!c.length) return null;
+  c.sort((a, b) => b.body.position.y - a.body.position.y); // bevorzugt Klötze von oben
+  return c[Math.floor(Math.random() * Math.min(5, c.length))];
+}
+
+class Ufo extends Enemy {
+  constructor(portalPos, normal) {
+    super('ufo', 2);
+    this.points = 200;
+    this.radius = 0.2;
+    this.color = 0xb8c4d6;
+    this.portalPos = portalPos.clone();
+    this.normal = normal.clone();
+    this.tilt = new THREE.Group();
+    const saucer = this.addHit(new THREE.Mesh(ufoSaucerGeo, this.flashMat(new THREE.MeshStandardMaterial({
+      color: 0xb8c4d6, metalness: 0.5, roughness: 0.3, emissive: 0x18202a }))));
+    saucer.castShadow = true;
+    const dome = this.addHit(new THREE.Mesh(ufoDomeGeo, new THREE.MeshStandardMaterial({
+      color: 0x9fe8ff, transparent: true, opacity: 0.35, roughness: 0.05, depthWrite: false })));
+    dome.position.y = 0.035;
+    const alien = new THREE.Mesh(unitSphere, new THREE.MeshStandardMaterial({ color: 0x8be37a, roughness: 0.5 }));
+    alien.scale.setScalar(0.045);
+    alien.position.y = 0.075;
+    const face = makeFace(0.012, 0.017, 0.009);
+    face.position.set(0, 0.088, 0.038);
+    const antenna = new THREE.Mesh(unitSphere, new THREE.MeshBasicMaterial({ color: 0xffd36e }));
+    antenna.scale.setScalar(0.01);
+    antenna.position.set(0, 0.14, 0);
+    this.rim = new THREE.Group();
+    for (let k = 0; k < 8; k++) {
+      const l = new THREE.Mesh(ufoLightGeo, additiveMaterial(COLORS[k % COLORS.length], 0.9));
+      l.position.set(Math.cos(k / 8 * Math.PI * 2) * 0.19, -0.005, Math.sin(k / 8 * Math.PI * 2) * 0.19);
+      this.rim.add(l);
+    }
+    this.tilt.add(saucer, dome, alien, face, antenna, this.rim);
+    this.beam = new THREE.Mesh(ufoBeamGeo, additiveMaterial(0xc8ff9a, 0.22));
+    this.beam.visible = false;
+    this.beam.frustumCulled = false;
+    this.group.add(this.tilt, this.beam);
+    this.group.position.copy(portalPos);
+    this.portal = openPortal(portalPos, normal);
+    this.move = new THREE.Vector3();
+    this.target = null;
+    this.idle = 0;
+    this.setState('emerge');
+  }
+  setState(s) { this.state = s; this.stateT = 0; }
+  moveTo(goal, speed, dt) {
+    eTmp2.copy(goal).sub(this.group.position);
+    const d = eTmp2.length();
+    eTmp2.setLength(Math.min(speed, d * 2));
+    this.move.lerp(eTmp2, Math.min(1, dt * 3));
+    return d;
+  }
+  release() {
+    if (this.target) this.target.stolenBy = null;
+    this.target = null;
+  }
+  knock(v) {
+    this.vel.add(v);
+    if (v.length() > 2 && (this.state === 'abduct' || this.state === 'escape')) { // Klotz fallen lassen
+      this.release();
+      this.setState('seek');
+    }
+  }
+  update(dt) {
+    const p = this.group.position;
+    const S = game.speed;
+    this.stateT += dt;
+    this.rim.rotation.y += dt * 3;
+    let beamLen = 0;
+    const lost = () => !this.target || this.target.dead;
+
+    switch (this.state) {
+      case 'emerge': // aus der Wand herausschweben
+        this.moveTo(eTmp.copy(this.portalPos).addScaledVector(this.normal, 0.7), 0.8, dt);
+        if (this.stateT > 1.2) { this.portal.goal = 0; this.setState('seek'); }
+        break;
+      case 'seek': {
+        if (lost()) { this.release(); this.target = pickUfoTarget(); }
+        if (!this.target) {
+          this.move.multiplyScalar(Math.max(0, 1 - dt * 2));
+          this.idle += dt;
+          if (this.idle > 8) this.setState('leave');
+          break;
+        }
+        this.target.stolenBy = this;
+        const tp = this.target.body.position;
+        if (this.moveTo(eTmp.set(tp.x, tp.y + 0.6, tp.z), 1.0 * S, dt) < 0.1) this.setState('abduct');
+        break;
+      }
+      case 'abduct': { // Klotz mit dem Traktorstrahl hochziehen
+        if (lost()) { this.release(); this.setState('seek'); break; }
+        const b = this.target.body;
+        this.moveTo(eTmp.set(b.position.x, p.y, b.position.z), 0.5, dt);
+        eTmp.set(p.x - b.position.x, p.y - 0.22 - b.position.y, p.z - b.position.z);
+        const d = eTmp.length();
+        if (d > 1.4) { this.release(); this.setState('seek'); break; }
+        eTmp.multiplyScalar(3);
+        if (eTmp.length() > 1.2 * S) eTmp.setLength(1.2 * S);
+        b.velocity.set(eTmp.x, eTmp.y, eTmp.z);
+        b.angularVelocity.scale(0.9, b.angularVelocity);
+        b.wakeUp();
+        beamLen = d + 0.22;
+        if (d < 0.1) this.setState('escape');
+        break;
+      }
+      case 'escape': { // mit dem Klotz zurück in die Wand
+        if (lost()) { this.release(); this.setState('seek'); break; }
+        const d = this.moveTo(this.portalPos, 0.7 * S, dt);
+        if (d < 1.2) this.portal.goal = 0.35;
+        const b = this.target.body;
+        b.position.set(p.x, p.y - 0.22, p.z);
+        b.velocity.set(this.move.x, this.move.y, this.move.z);
+        b.angularVelocity.set(0, 1, 0);
+        beamLen = 0.22;
+        if (d < 0.08) {
+          const stolen = this.target;
+          this.release();
+          removeObject(stolen);
+          blockStolen();
+          this.remove();
+          return;
+        }
+        break;
+      }
+      case 'leave': {
+        const d = this.moveTo(this.portalPos, 1.0, dt);
+        if (d < 1.2) this.portal.goal = 0.35;
+        if (d < 0.08) { this.remove(); return; }
+        break;
+      }
+    }
+    p.addScaledVector(this.move, dt).addScaledVector(this.vel, dt);
+    this.vel.multiplyScalar(Math.max(0, 1 - dt * 2.5));
+    p.y = Math.max(p.y, floorY + 0.25);
+    this.beam.visible = beamLen > 0;
+    this.beam.scale.set(1, Math.max(0.01, beamLen), 1);
+    horizontalToPlayer(p, eTmp);
+    this.group.rotation.y = Math.atan2(eTmp.x, eTmp.z);
+    this.tilt.rotation.z = Math.sin(nowSec * 2) * 0.08;
+    this.tilt.position.y = Math.sin(nowSec * 3) * 0.01;
+  }
+  onRemove() {
+    this.release();
+    this.portal.goal = 0;
+    this.portal.closing = true;
+  }
+  kill(point, dir, cutNormal, byPlayer) {
+    if (byPlayer) addScore(this.points);
+    const p = this.group.position.clone();
+    emitSparks(p, 0xc8ff9a, 24, 2.5);
+    confetti(p);
+    const parts = [];
+    for (let k = 0; k < 5; k++) {
+      const a = k / 5 * Math.PI * 2;
+      parts.push({
+        half: new THREE.Vector3(0.05, 0.02, 0.05),
+        pos: p.clone().add(new THREE.Vector3(Math.cos(a) * 0.12, 0, Math.sin(a) * 0.12)),
+        color: k === 0 ? 0x8be37a : 0xb8c4d6,
+      });
+    }
+    this.debris(parts, dir);
+    this.remove();
+  }
+}
+
+// ---- Erscheinen ----
+const spawnDir = new THREE.Vector3();
+function playerForward(out) {
+  camera.getWorldDirection(out).setY(0);
+  if (out.lengthSq() < 1e-6) out.set(0, 0, -1);
+  return out.normalize();
+}
+
+// Punkt vor dir (±45°), nicht hinter einer echten Wand
+function spawnPoint(dist) {
+  const f = playerForward(new THREE.Vector3());
+  const from = playerPos.clone().setY(floorY + 0.5);
+  for (let i = 0; i < 8; i++) {
+    spawnDir.copy(f).applyAxisAngle(UP, (Math.random() - 0.5) * 1.6);
+    const d = Math.min(dist, distanceToWall(from, spawnDir) - 0.4);
+    if (d >= 1.3) return playerPos.clone().addScaledVector(spawnDir, d).setY(floorY);
+  }
+  return playerPos.clone().addScaledVector(f, 1.5).setY(floorY);
+}
+
+// Stelle an einer echten Wand für das Ufo-Portal; ohne Raumscan 3,5 m vor dir in der Luft
+function findPortal() {
+  const f = playerForward(new THREE.Vector3());
+  const from = playerPos.clone();
+  from.y = THREE.MathUtils.clamp(playerPos.y, floorY + 0.9, floorY + 1.8);
+  for (let i = 0; i < 10; i++) {
+    spawnDir.copy(f).applyAxisAngle(UP, (Math.random() - 0.5) * 2.4);
+    const d = distanceToWall(from, spawnDir);
+    if (d > 1.2 && d < 15) return { pos: from.clone().addScaledVector(spawnDir, d - 0.03), normal: spawnDir.clone().negate() };
+  }
+  spawnDir.copy(f).applyAxisAngle(UP, (Math.random() - 0.5) * 1.2);
+  return { pos: from.clone().addScaledVector(spawnDir, 3.5), normal: spawnDir.clone().negate() };
+}
+
+function spawnEnemy(type) {
+  camera.getWorldPosition(playerPos);
+  if (type === 'slime') return new Slime(spawnPoint(3.2).setY(floorY + 0.4));
+  if (type === 'golem') return new Golem(spawnPoint(3.2));
+  if (type === 'drone') return new Drone(spawnPoint(2.4).setY(playerPos.y + 0.1));
+  const portal = findPortal();
+  return new Ufo(portal.pos, portal.normal);
+}
+
+function clearEnemies() {
+  for (const e of [...enemies]) e.remove();
+}
+
+function updateEnemies(dt) {
+  for (const e of [...enemies]) {
+    if (e.dead) continue;
+    e.update(dt);
+    if (e.dead) continue;
+    e.updateFlash(dt);
+    // Sicherheitsnetz: zu weit weg geflogen
+    if (e.center(eTmp).distanceTo(playerPos) > 15) e.remove();
+  }
+  updatePortals(dt);
+}
+
+// ================= Spielmodi: Sandkasten, Endlos, Wellen =================
+const GAME_MODES = ['sandbox', 'endless', 'waves'];
+const GAME_NAMES = { sandbox: 'Sandkasten', endless: 'Endlos', waves: 'Wellen' };
+const MAX_LIVES = 3;
+const game = {
+  mode: 'sandbox', state: 'playing', score: 0, lives: MAX_LIVES, wave: 0, queue: [],
+  nextSpawn: 0, timer: 0, speed: 1, started: 0, sandboxType: 0,
+};
+
+function loadHighscore(mode) {
+  try { return Number(localStorage.getItem('repulsor-highscore-' + mode)) || 0; } catch (e) { return 0; }
+}
+function saveHighscore(mode, value) {
+  try { localStorage.setItem('repulsor-highscore-' + mode, String(value)); } catch (e) { /* egal */ }
+}
+
+function setGameMode(mode) {
+  game.mode = mode;
+  startGame();
+  const sub = mode === 'sandbox' ? 'A/X (Hand oben): Gegner rufen'
+    : mode === 'endless' ? 'Gegner ohne Ende – sammle Punkte'
+    : `${MAX_LIVES} Leben – überstehe die Wellen`;
+  showMessage(GAME_NAMES[mode], sub, 3);
+}
+
+function startGame() {
+  clearEnemies();
+  Object.assign(game, { state: 'playing', score: 0, lives: MAX_LIVES, wave: 0, queue: [], speed: 1, started: nowSec, nextSpawn: nowSec + 2.5 });
+  respawnInFront();
+  if (game.mode === 'waves') nextWave();
+}
+
+function waveList(n) {
+  if (n === 1) return ['slime', 'slime'];
+  if (n === 2) return ['slime', 'golem', 'slime'];
+  if (n === 3) return ['golem', 'drone', 'slime', 'golem'];
+  if (n === 4) return ['ufo', 'slime', 'golem', 'drone'];
+  const list = [];
+  let ufos = 0;
+  for (let i = 0; i < 2 + n; i++) {
+    let t = ENEMY_TYPES[Math.floor(Math.random() * ENEMY_TYPES.length)];
+    if (t === 'ufo' && ++ufos > 2) t = 'slime';
+    list.push(t);
+  }
+  return list;
+}
+
+function nextWave() {
+  game.wave++;
+  game.queue = waveList(game.wave);
+  game.speed = Math.min(1.8, 1 + 0.07 * (game.wave - 1));
+  game.nextSpawn = nowSec + 2;
+  game.state = 'playing';
+  showMessage(`Welle ${game.wave}`, `${game.queue.length} Gegner`, 2.5);
+}
+
+function addScore(n) {
+  if (game.mode === 'sandbox' || game.state === 'over') return;
+  game.score += n;
+}
+
+function loseLife(title) {
+  if (game.mode !== 'waves' || game.state === 'over') {
+    showMessage(title, '', 1.2);
+    return;
+  }
+  game.lives--;
+  if (game.lives <= 0) gameOver();
+  else showMessage(title, '♥'.repeat(game.lives) + '♡'.repeat(MAX_LIVES - game.lives), 1.5);
+}
+
+function playerHit() {
+  damageFlash = 1;
+  for (const c of controllers) haptic(c, 1, 200);
+  loseLife('Autsch!');
+}
+
+function blockStolen() {
+  if (game.mode === 'endless') game.score = Math.max(0, game.score - 100);
+  loseLife('Klotz geklaut!');
+}
+
+function gameOver() {
+  game.state = 'over';
+  game.timer = nowSec + 6;
+  clearEnemies();
+  const best = loadHighscore(game.mode);
+  const record = game.score > best;
+  if (record) saveHighscore(game.mode, game.score);
+  showMessage('Game Over', `${game.score} Punkte${record ? ' · Neuer Rekord!' : ''}`, 5.5);
+}
+
+function mainEnemyCount() {
+  return enemies.filter(e => !e.minor).length;
+}
+
+function updateGame(dt) {
+  camera.getWorldPosition(playerPos);
+  updateEnemies(dt);
+
+  if (game.state === 'over') {
+    if (nowSec >= game.timer) startGame();
+  } else if (game.mode === 'waves') {
+    if (game.state === 'playing') {
+      if (game.queue.length && nowSec >= game.nextSpawn) {
+        spawnEnemy(game.queue.shift());
+        game.nextSpawn = nowSec + (2.2 + Math.random()) / game.speed;
+      }
+      if (!game.queue.length && mainEnemyCount() === 0) {
+        const bonus = game.wave * 100;
+        game.score += bonus;
+        game.state = 'between';
+        game.timer = nowSec + 3.5;
+        showMessage('Welle geschafft!', `+${bonus} Bonus`, 2.5);
+      }
+    } else if (game.state === 'between' && nowSec >= game.timer) {
+      nextWave();
+    }
+  } else if (game.mode === 'endless') {
+    const t = nowSec - game.started;
+    game.speed = Math.min(1.8, 1 + t / 240);
+    if (nowSec >= game.nextSpawn) {
+      game.nextSpawn = nowSec + Math.max(1.8, 5 - t / 40);
+      if (mainEnemyCount() < 6) {
+        let type = ENEMY_TYPES[Math.floor(Math.random() * ENEMY_TYPES.length)];
+        if (type === 'ufo' && (objects.length === 0 || enemies.filter(e => e.type === 'ufo').length >= 2)) type = 'slime';
+        spawnEnemy(type);
+      }
+    }
+  }
+  updateGameUi(dt);
+}
+
+// ---- Anzeige: Punkte oben im Blickfeld, große Meldungen, roter Blitz bei Treffern ----
+function makeCameraPanel(w, h, cw, ch, y, z) {
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false, depthWrite: false })
+  );
+  mesh.position.set(0, y, z);
+  mesh.renderOrder = 1000;
+  mesh.frustumCulled = false;
+  camera.add(mesh);
+  return { canvas, texture, mesh, text: '' };
+}
+const scorePanel = makeCameraPanel(0.34, 0.034, 1024, 104, 0.2, -0.7);
+const messagePanel = makeCameraPanel(0.34, 0.085, 1024, 256, 0.06, -0.7);
+messagePanel.mesh.visible = false;
+let messageUntil = 0;
+let messageLength = 1;
+let damageFlash = 0;
+const damageSphere = new THREE.Mesh(
+  new THREE.SphereGeometry(0.25, 16, 12),
+  new THREE.MeshBasicMaterial({ color: 0xff3355, transparent: true, opacity: 0, side: THREE.BackSide, depthTest: false, depthWrite: false })
+);
+damageSphere.renderOrder = 998;
+damageSphere.frustumCulled = false;
+damageSphere.visible = false;
+camera.add(damageSphere);
+
+function showMessage(title, sub, seconds = 2) {
+  const ctx = messagePanel.canvas.getContext('2d');
+  ctx.clearRect(0, 0, 1024, 256);
+  ctx.fillStyle = 'rgba(10, 14, 24, 0.7)';
+  ctx.beginPath();
+  ctx.roundRect(4, 4, 1016, 248, 36);
+  ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 96px system-ui, sans-serif';
+  ctx.fillText(title, 512, sub ? 100 : 128);
+  if (sub) {
+    ctx.fillStyle = '#ffd36e';
+    ctx.font = '52px system-ui, sans-serif';
+    ctx.fillText(sub, 512, 196);
+  }
+  messagePanel.texture.needsUpdate = true;
+  messagePanel.mesh.visible = true;
+  messageUntil = nowSec + seconds;
+  messageLength = seconds;
+}
+
+function updateGameUi(dt) {
+  let text;
+  if (game.mode === 'sandbox') {
+    text = `Sandkasten  ·  A/X: ${ENEMY_NAMES[ENEMY_TYPES[game.sandboxType]]} rufen  ·  B/Y halten: Modus`;
+  } else if (game.mode === 'endless') {
+    text = `Endlos  ·  ${game.score} Punkte  ·  Rekord ${loadHighscoreCached('endless')}`;
+  } else {
+    text = `Welle ${game.wave}  ·  ${'♥'.repeat(Math.max(0, game.lives))}${'♡'.repeat(MAX_LIVES - Math.max(0, game.lives))}  ·  ${game.score} Punkte  ·  Rekord ${loadHighscoreCached('waves')}`;
+  }
+  if (text !== scorePanel.text) {
+    scorePanel.text = text;
+    const ctx = scorePanel.canvas.getContext('2d');
+    ctx.clearRect(0, 0, 1024, 104);
+    ctx.fillStyle = 'rgba(10, 14, 24, 0.6)';
+    ctx.beginPath();
+    ctx.roundRect(4, 4, 1016, 96, 30);
+    ctx.fill();
+    ctx.fillStyle = '#e8f0ff';
+    ctx.font = 'bold 44px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 512, 54);
+    scorePanel.texture.needsUpdate = true;
+  }
+
+  const left = messageUntil - nowSec;
+  messagePanel.mesh.visible = left > 0;
+  messagePanel.mesh.material.opacity = Math.min(1, left / 0.4);
+
+  damageFlash = Math.max(0, damageFlash - dt * 2.5);
+  damageSphere.visible = damageFlash > 0;
+  damageSphere.material.opacity = damageFlash * 0.35;
+}
+
+const highscoreCache = {};
+function loadHighscoreCached(mode) {
+  if (game.state === 'over' || !(mode in highscoreCache)) highscoreCache[mode] = loadHighscore(mode);
+  return Math.max(highscoreCache[mode], game.mode === mode ? game.score : 0);
 }
 
 // ================= Controller (über WebXR) =================
@@ -1335,7 +2384,7 @@ for (let i = 0; i < 2; i++) {
   const fx = makeHandFx();
   controller.add(fx.group);
   const weapons = makeWeapons();
-  controller.add(weapons.laser.group, weapons.pistol.group, weapons.sword.group);
+  controller.add(weapons.laser.group, weapons.pistol.group);
   controller.userData = {
     mode: 'push', active: false, inputSource: null, lastPulse: 0, lastShot: 0,
     angle: CFG.push.angle, power: 1, showUntil: 0, fx, weapons, settings: {},
@@ -1372,6 +2421,7 @@ for (let i = 0; i < 2; i++) {
   grip.add(modelFactory.createControllerModel(grip));
   scene.add(grip);
   controller.userData.grip = grip;
+  grip.add(weapons.sword.group); // Schwert zeigt aus der Faust nach oben, nicht in Zeigerichtung
 
   controllers.push(controller);
 }
@@ -1385,6 +2435,7 @@ spawnWall(camera.position, new THREE.Vector3(0, 0, -1)); // Vorschau am Desktop
 let waitingForSpawn = false;
 let sessionStart = 0;
 renderer.xr.addEventListener('sessionstart', () => {
+  clearEnemies();
   floorSource = 'none';
   planeFloorY = null;
   clearWalls();
@@ -1422,7 +2473,7 @@ renderer.setAnimationLoop((time, frame) => {
     const elapsed = performance.now() / 1000 - sessionStart;
     if ((floorSource === 'depth' || floorSource === 'manual') && elapsed > 0.3 || elapsed > 3) {
       waitingForSpawn = false;
-      respawnInFront();
+      setGameMode(game.mode); // baut die Mauer auf und startet den Spielmodus
     }
   }
 
@@ -1438,6 +2489,8 @@ renderer.setAnimationLoop((time, frame) => {
   }
   updateWaves(dt);
   updateBullets(dt);
+  if (renderer.xr.isPresenting && !waitingForSpawn) updateGame(dt);
+  else updateGameUi(dt);
 
   world.step(1 / 72, dt, 3);
 
