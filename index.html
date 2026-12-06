@@ -28,6 +28,7 @@
   <p>Sticks: links/rechts = Öffnungswinkel, oben/unten = Stärke</p>
   <p>Blöcke schweben? Controller auf den Boden halten und A oder X drücken.</p>
   <p>B oder Y: Diagnose-Anzeige ein/aus</p>
+  <p>Stick hineindrücken: Waffe wechseln (Druckwelle → Ansaugen → Laser → Pistole → Schwert)</p>
 </div>
 
 <script type="module">
@@ -73,10 +74,40 @@ const CFG = {
     deadzone: 0.15,   // kleine Stick-Bewegungen ignorieren
     labelSeconds: 1.5,// so lange bleibt die Anzeige nach dem Verstellen sichtbar
   },
+
+  // Waffen (Stick hineindrücken = nächste Waffe)
+  laser: {
+    range: 8,         // Reichweite (Meter)
+    dps: 2.5,         // Schaden pro Sekunde (ein ganzer Block hat 1 Lebenspunkt)
+  },
+  pistol: {
+    speed: 30,        // Geschossgeschwindigkeit (m/s)
+    cooldown: 0.16,   // Abstand zwischen zwei Schüssen bei gehaltenem Trigger (Sekunden)
+    damage: 0.55,     // Schaden pro Treffer
+    impulse: 1.5,     // Wucht des Treffers
+    range: 25,        // danach verschwindet das Geschoss (Meter)
+  },
+  sword: {
+    length: 0.9,      // Klingenlänge (Meter)
+    minSpeed: 1.5,    // ab dieser Schwunggeschwindigkeit schneidet die Klinge (m/s), darunter schiebt sie nur
+    damage: 1,        // Schaden bei minSpeed, steigt mit der Geschwindigkeit
+  },
+  debris: {
+    maxObjects: 160,      // mehr Teile gleichzeitig nicht – sonst verschwinden die ältesten Trümmer
+    minPieceVolume: 2e-4, // kleinere Bruchstücke zerfallen zu Funken (m³)
+    immune: 0.2,          // frische Bruchstücke sind so lange unverwundbar (sonst zerlegt ein Hieb alles auf einmal)
+  },
 };
 const COLORS = [0x4f8cff, 0xff6b6b, 0xffc145, 0x3ddc97, 0xb388ff, 0xff8fd8];
 const PUSH_COLOR = 0x66ccff;
 const PULL_COLOR = 0xffa040;
+const LASER_COLOR = 0xff3344;
+const PISTOL_COLOR = 0xffd24a;
+const SWORD_COLOR = 0xc8e6ff;
+const WEAPONS = ['push', 'pull', 'laser', 'pistol', 'sword'];
+const WEAPON_NAMES = { push: 'Druckwelle', pull: 'Ansaugen', laser: 'Laser', pistol: 'Pistole', sword: 'Schwert' };
+const WEAPON_COLORS = { push: PUSH_COLOR, pull: PULL_COLOR, laser: LASER_COLOR, pistol: PISTOL_COLOR, sword: SWORD_COLOR };
+let nowSec = 0; // aktuelle Zeit in Sekunden (wird in der Spielschleife gesetzt)
 
 // ================= three.js: Renderer, Szene, Kamera =================
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -404,25 +435,32 @@ function measureFloorByHitTest(frame) {
   if (hitFloorY !== null) applyFloor(hitFloorY, 'depth');
 }
 
-const objects = []; // Paare aus { mesh (Grafik), body (Physik) }
+const objects = []; // { mesh (Grafik), body (Physik), kind, Maße, hp (Lebenspunkte), ... }
+const UP = new THREE.Vector3(0, 1, 0);
 
 function addObject(kind, pos, yaw, color) {
   const s = CFG.blockSize;
-  let geometry, shape, mass;
+  const quat = new THREE.Quaternion().setFromAxisAngle(UP, yaw);
+  if (kind === 'sphere') return makeObject({ kind, radius: s * 0.5, pos, quat, color, mass: 0.8 });
+  if (kind === 'cylinder') return makeObject({ kind, radius: s * 0.45, height: s * 1.2, pos, quat, color, mass: 1 });
+  return makeObject({ kind: 'box', half: new THREE.Vector3(s / 2, s / 2, s / 2), pos, quat, color, mass: 1 });
+}
+
+// Legt ein Physik-Objekt an. Bruchstücke (gen > 0) sind immer Quader mit beliebigen Maßen.
+function makeObject({ kind, half, radius, height, pos, quat, color, mass, gen = 0, velocity, angularVelocity }) {
+  let geometry, shape, hitRadius;
   if (kind === 'sphere') {
-    const r = s * 0.5;
-    geometry = new THREE.SphereGeometry(r, 24, 16);
-    shape = new CANNON.Sphere(r);
-    mass = 0.8;
+    geometry = new THREE.SphereGeometry(radius, 24, 16);
+    shape = new CANNON.Sphere(radius);
+    hitRadius = radius;
   } else if (kind === 'cylinder') {
-    const r = s * 0.45, h = s * 1.2;
-    geometry = new THREE.CylinderGeometry(r, r, h, 16);
-    shape = new CANNON.Cylinder(r, r, h, 16);
-    mass = 1;
+    geometry = new THREE.CylinderGeometry(radius, radius, height, 16);
+    shape = new CANNON.Cylinder(radius, radius, height, 16);
+    hitRadius = Math.max(radius, height / 2) * 0.9;
   } else {
-    geometry = new THREE.BoxGeometry(s, s, s);
-    shape = new CANNON.Box(new CANNON.Vec3(s / 2, s / 2, s / 2));
-    mass = 1;
+    geometry = new THREE.BoxGeometry(half.x * 2, half.y * 2, half.z * 2);
+    shape = new CANNON.Box(new CANNON.Vec3(half.x, half.y, half.z));
+    hitRadius = (half.x + half.y + half.z) / 3 * 1.15;
   }
 
   const mesh = new THREE.Mesh(
@@ -432,25 +470,201 @@ function addObject(kind, pos, yaw, color) {
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   mesh.frustumCulled = false; // nie wegoptimieren, auch nicht am Rand des Sichtfelds oder ganz nah
+  mesh.position.copy(pos);
+  mesh.quaternion.copy(quat);
   scene.add(mesh);
 
   const body = new CANNON.Body({ mass, shape, linearDamping: 0.05, angularDamping: 0.05 });
   body.position.set(pos.x, pos.y, pos.z);
-  body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), yaw);
+  body.quaternion.set(quat.x, quat.y, quat.z, quat.w);
+  if (velocity) body.velocity.set(velocity.x, velocity.y, velocity.z);
+  if (angularVelocity) body.angularVelocity.set(angularVelocity.x, angularVelocity.y, angularVelocity.z);
   body.sleepSpeedLimit = 0.2;
   world.addBody(body);
 
-  objects.push({ mesh, body, start: new THREE.Vector3(pos.x, pos.y, pos.z) });
+  // Lebenspunkte: ganzer Block = 1, Bruchstücke je nach Größe weniger
+  const blockVolume = CFG.blockSize ** 3;
+  const hp = gen === 0 ? 1 : THREE.MathUtils.clamp(2 * 8 * half.x * half.y * half.z / blockVolume, 0.25, 1);
+  const o = {
+    mesh, body, kind, half, radius, height, color, gen, hitRadius,
+    hp, maxHp: hp, flash: 0, immuneUntil: gen > 0 ? nowSec + CFG.debris.immune : 0, dead: false,
+    start: new THREE.Vector3(pos.x, pos.y, pos.z),
+  };
+  mesh.userData.obj = o;
+  objects.push(o);
+  return o;
+}
+
+function removeObject(o) {
+  const i = objects.indexOf(o);
+  if (i >= 0) objects.splice(i, 1);
+  o.dead = true;
+  scene.remove(o.mesh);
+  o.mesh.geometry.dispose();
+  o.mesh.material.dispose();
+  world.removeBody(o.body);
 }
 
 function clearObjects() {
-  for (const { mesh, body } of objects) {
-    scene.remove(mesh);
-    mesh.geometry.dispose();
-    mesh.material.dispose();
-    world.removeBody(body);
+  for (const o of [...objects]) removeObject(o);
+}
+
+// ---- Schaden & Zerbrechen ----
+function damageObject(o, amount, point, dir, cutNormal) {
+  if (o.dead || nowSec < o.immuneUntil) return false;
+  o.hp -= amount;
+  o.flash = 1;
+  if (o.hp <= 0) {
+    breakObject(o, point, dir, cutNormal);
+    return true;
   }
-  objects.length = 0;
+  return false;
+}
+
+// Platz für neue Bruchstücke schaffen: die ältesten Trümmer verschwinden
+function makeRoom(n) {
+  while (objects.length + n > CFG.debris.maxObjects) {
+    const old = objects.find(o => o.gen > 0);
+    if (!old) break;
+    emitSparks(old.body.position, old.color, 6, 1);
+    removeObject(old);
+  }
+}
+
+const invQuat = new THREE.Quaternion();
+// Mit cutNormal (Laser, Schwert): der Quader wird entlang der Schnittebene in zwei Hälften geteilt.
+// Ohne (Pistole): er zerspringt in 8 kleinere Würfel. Zu kleine Teile zerfallen zu Funken.
+function breakObject(o, point, dir, cutNormal) {
+  const b = o.body;
+  const center = new THREE.Vector3(b.position.x, b.position.y, b.position.z);
+  const quat = new THREE.Quaternion(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+  const vel = new THREE.Vector3(b.velocity.x, b.velocity.y, b.velocity.z);
+  const angVel = new THREE.Vector3(b.angularVelocity.x, b.angularVelocity.y, b.angularVelocity.z);
+  removeObject(o);
+  emitSparks(point ?? center, o.color, 24, 2.5);
+
+  // Kugeln und Zylinder werden wie ein etwas kleinerer Quader behandelt
+  let half;
+  if (o.kind === 'box') half = o.half.clone();
+  else if (o.kind === 'sphere') half = new THREE.Vector3().setScalar(o.radius * 0.75);
+  else half = new THREE.Vector3(o.radius * 0.75, o.height / 2, o.radius * 0.75);
+
+  let axes = [0, 1, 2];
+  if (cutNormal && o.kind === 'box') {
+    // die Achse des Quaders, die am besten zur Schnittrichtung passt
+    const n = cutNormal.clone().applyQuaternion(invQuat.copy(quat).invert());
+    const a = [Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)];
+    axes = [a.indexOf(Math.max(...a))];
+  }
+  const newHalf = half.clone();
+  for (const k of axes) newHalf.setComponent(k, half.getComponent(k) / 2);
+  if (8 * newHalf.x * newHalf.y * newHalf.z < CFG.debris.minPieceVolume) {
+    emitSparks(center, 0xffffff, 16, 3);
+    return;
+  }
+
+  const count = 1 << axes.length;
+  makeRoom(count);
+  const density = 1 / CFG.blockSize ** 3;
+  const mass = Math.max(0.02, density * 8 * newHalf.x * newHalf.y * newHalf.z);
+  const separate = axes.length === 1 ? 0.6 : 1.4; // Teile fliegen etwas auseinander
+  for (let m = 0; m < count; m++) {
+    const off = new THREE.Vector3();
+    axes.forEach((k, j) => off.setComponent(k, ((m >> j) & 1 ? 1 : -1) * (newHalf.getComponent(k) + 0.002)));
+    off.applyQuaternion(quat);
+    const pos = center.clone().add(off);
+    const v = vel.clone().addScaledVector(off.clone().normalize(), separate);
+    if (dir) v.addScaledVector(dir, 0.8);
+    const w = angVel.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(4));
+    makeObject({ kind: 'box', half: newHalf.clone(), pos, quat, color: o.color, mass, gen: o.gen + 1, velocity: v, angularVelocity: w });
+  }
+}
+
+// ---- Funken (ein gemeinsames Partikelsystem) ----
+const SPARKS = 600;
+const sparkPos = new Float32Array(SPARKS * 3).fill(-1000);
+const sparkCol = new Float32Array(SPARKS * 3);
+const sparkBase = new Float32Array(SPARKS * 3);
+const sparkVel = new Float32Array(SPARKS * 3);
+const sparkLife = new Float32Array(SPARKS);
+const sparkMaxLife = new Float32Array(SPARKS).fill(1);
+const sparkGeo = new THREE.BufferGeometry();
+sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
+sparkGeo.setAttribute('color', new THREE.BufferAttribute(sparkCol, 3));
+const sparkPoints = new THREE.Points(sparkGeo, new THREE.PointsMaterial({
+  size: 0.014, vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+}));
+sparkPoints.frustumCulled = false;
+scene.add(sparkPoints);
+let sparkNext = 0;
+const sparkColor = new THREE.Color();
+
+function emitSparks(pos, color, count, speed, dir) {
+  sparkColor.setHex(color);
+  for (let n = 0; n < count; n++) {
+    const i = sparkNext;
+    sparkNext = (sparkNext + 1) % SPARKS;
+    sparkPos[i * 3] = pos.x; sparkPos[i * 3 + 1] = pos.y; sparkPos[i * 3 + 2] = pos.z;
+    // zufällige Richtung, optional in eine Vorzugsrichtung geneigt
+    let x = Math.random() * 2 - 1, y = Math.random() * 2 - 1, z = Math.random() * 2 - 1;
+    const l = Math.hypot(x, y, z) || 1;
+    const sp = speed * (0.3 + Math.random() * 0.7);
+    x = x / l * sp; y = y / l * sp; z = z / l * sp;
+    if (dir) { x += dir.x * speed * 0.6; y += dir.y * speed * 0.6; z += dir.z * speed * 0.6; }
+    sparkVel[i * 3] = x; sparkVel[i * 3 + 1] = y + speed * 0.3; sparkVel[i * 3 + 2] = z;
+    // Mischung aus Objektfarbe und Weiß, damit es glüht
+    const mix = Math.random() * 0.5;
+    sparkBase[i * 3] = sparkColor.r + (1 - sparkColor.r) * mix;
+    sparkBase[i * 3 + 1] = sparkColor.g + (1 - sparkColor.g) * mix;
+    sparkBase[i * 3 + 2] = sparkColor.b + (1 - sparkColor.b) * mix;
+    sparkLife[i] = sparkMaxLife[i] = 0.3 + Math.random() * 0.5;
+  }
+}
+
+function updateSparks(dt) {
+  for (let i = 0; i < SPARKS; i++) {
+    if (sparkLife[i] <= 0) continue;
+    sparkLife[i] -= dt;
+    if (sparkLife[i] <= 0) {
+      sparkPos[i * 3 + 1] = -1000;
+      sparkCol[i * 3] = sparkCol[i * 3 + 1] = sparkCol[i * 3 + 2] = 0;
+      continue;
+    }
+    sparkVel[i * 3 + 1] -= 9.82 * dt;
+    sparkPos[i * 3] += sparkVel[i * 3] * dt;
+    sparkPos[i * 3 + 1] = Math.max(floorY + 0.003, sparkPos[i * 3 + 1] + sparkVel[i * 3 + 1] * dt);
+    sparkPos[i * 3 + 2] += sparkVel[i * 3 + 2] * dt;
+    const f = sparkLife[i] / sparkMaxLife[i];
+    sparkCol[i * 3] = sparkBase[i * 3] * f;
+    sparkCol[i * 3 + 1] = sparkBase[i * 3 + 1] * f;
+    sparkCol[i * 3 + 2] = sparkBase[i * 3 + 2] * f;
+  }
+  sparkGeo.attributes.position.needsUpdate = true;
+  sparkGeo.attributes.color.needsUpdate = true;
+}
+
+// ---- Strahlen gegen Objekte und Umgebung ----
+const objRay = new THREE.Raycaster();
+function raycastObjects(origin, dir, far) {
+  if (objects.length === 0) return null;
+  objRay.set(origin, dir);
+  objRay.far = far;
+  const hit = objRay.intersectObjects(objects.map(o => o.mesh), false)[0];
+  return hit ? { o: hit.object.userData.obj, point: hit.point, distance: hit.distance } : null;
+}
+
+// Abstand bis zur nächsten echten Wand oder zum Boden (höchstens far)
+function environmentDistance(origin, dir, far) {
+  let d = Math.min(far, distanceToWall(origin, dir));
+  if (dir.y < -1e-4) d = Math.min(d, (floorY - origin.y) / dir.y);
+  return Math.max(0, d);
+}
+
+const relPoint = new CANNON.Vec3();
+function impulseAt(body, dir, amount, point) {
+  relPoint.set(point.x - body.position.x, point.y - body.position.y, point.z - body.position.z);
+  body.wakeUp();
+  body.applyImpulse(new CANNON.Vec3(dir.x * amount, dir.y * amount, dir.z * amount), relPoint);
 }
 
 // Baut eine Mauer aus Würfeln vor der angegebenen Position, plus ein paar Kugeln und Zylinder obendrauf
@@ -592,8 +806,18 @@ function drawLabel(fx, text, color) {
 function updateStick(controller, dt, now) {
   const ud = controller.userData;
   const S = CFG.sticks;
+  const repulsor = ud.mode === 'push' || ud.mode === 'pull';
+
+  // Stick hineindrücken: nächste Waffe
+  const stickClick = ud.inputSource?.gamepad?.buttons?.[3]?.pressed ?? false;
+  if (stickClick && !ud.prevStick) {
+    setMode(controller, WEAPONS[(WEAPONS.indexOf(ud.mode) + 1) % WEAPONS.length]);
+    haptic(controller, 0.6, 50);
+  }
+  ud.prevStick = stickClick;
+
   const axes = ud.inputSource?.gamepad?.axes;
-  if (axes) {
+  if (axes && repulsor) {
     // Quest-Controller: Thumbstick liegt auf axes[2] (x) und axes[3] (y); y ist nach oben negativ
     const x = axes.length >= 4 ? axes[2] : (axes[0] ?? 0);
     const y = axes.length >= 4 ? axes[3] : (axes[1] ?? 0);
@@ -616,6 +840,7 @@ function updateStick(controller, dt, now) {
     haptic(controller, 1.0, 150);
     ud.showUntil = now + S.labelSeconds;
     ud.labelOverride = 'Boden gesetzt';
+    ud.labelColor = 0xffffff;
   }
   ud.prevA = buttonA;
 
@@ -633,8 +858,8 @@ function updateStick(controller, dt, now) {
   fx.label.visible = adjusting;
   if (!adjusting) ud.labelOverride = null;
   if (adjusting && ud.labelOverride) {
-    drawLabel(fx, ud.labelOverride, 0xffffff);
-  } else if (adjusting) {
+    drawLabel(fx, ud.labelOverride, ud.labelColor ?? 0xffffff);
+  } else if (adjusting && repulsor) {
     const deg = Math.round(THREE.MathUtils.radToDeg(ud.angle * 2)); // voller Öffnungswinkel
     const pct = Math.round(ud.power * 100);
     drawLabel(fx, `${deg}° · ${pct} %`, ud.mode === 'pull' ? PULL_COLOR : PUSH_COLOR);
@@ -791,19 +1016,317 @@ function updatePull(controller, dt, time, adjusting) {
   }
 }
 
+// ================= Waffen: Modelle an der Hand =================
+function makeWeapons() {
+  // --- Laser: kleiner Emitter, Strahl (Kern + Glühen) und Lichtpunkt am Ziel ---
+  const laser = new THREE.Group();
+  const emitterGeo = new THREE.CylinderGeometry(0.012, 0.016, 0.05, 16);
+  emitterGeo.rotateX(Math.PI / 2);
+  const emitter = new THREE.Mesh(emitterGeo, new THREE.MeshStandardMaterial({ color: 0x333840, metalness: 0.5, roughness: 0.4 }));
+  emitter.position.z = -0.01;
+  const lens = new THREE.Mesh(new THREE.SphereGeometry(0.009, 12, 8), new THREE.MeshBasicMaterial({ color: LASER_COLOR }));
+  lens.position.z = -0.036;
+  const beamGeo = (r) => {
+    const g = new THREE.CylinderGeometry(r, r, 1, 8, 1, true);
+    g.rotateX(Math.PI / 2);
+    g.translate(0, 0, -0.5); // von der Hand nach vorne, Länge 1 → per scale.z auf Trefferabstand
+    return g;
+  };
+  const beam = new THREE.Group();
+  const beamCore = new THREE.Mesh(beamGeo(0.0025), additiveMaterial(0xffd0d8, 1));
+  const beamGlow = new THREE.Mesh(beamGeo(0.01), additiveMaterial(LASER_COLOR, 0.45));
+  beam.add(beamCore, beamGlow);
+  beam.position.z = -0.036;
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(0.025, 12, 8), additiveMaterial(LASER_COLOR, 0.9));
+  beam.visible = dot.visible = false;
+  [emitter, lens, beamCore, beamGlow, dot].forEach(m => { m.frustumCulled = false; });
+  laser.add(emitter, lens, beam);
+
+  // --- Pistole: Lauf, Griff, Mündungsfeuer ---
+  const pistol = new THREE.Group();
+  const gunMat = new THREE.MeshStandardMaterial({ color: 0x2b2f36, metalness: 0.6, roughness: 0.35 });
+  const gun = new THREE.Group();
+  const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.034, 0.16), gunMat);
+  barrel.position.set(0, 0.012, -0.05);
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.08, 0.034), gunMat);
+  handle.position.set(0, -0.03, 0.01);
+  handle.rotation.x = -0.25;
+  const sight = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.008, 0.01), new THREE.MeshBasicMaterial({ color: PISTOL_COLOR }));
+  sight.position.set(0, 0.033, -0.12);
+  const muzzle = new THREE.Mesh(new THREE.SphereGeometry(0.03, 12, 8), additiveMaterial(PISTOL_COLOR, 0.9));
+  muzzle.position.set(0, 0.012, -0.15);
+  muzzle.visible = false;
+  gun.add(barrel, handle, sight, muzzle);
+  pistol.add(gun);
+
+  // --- Schwert: Klinge, Parierstange, Griff, Knauf ---
+  const sword = new THREE.Group();
+  const L = CFG.sword.length;
+  const steel = new THREE.MeshStandardMaterial({ color: 0xdfe6ee, metalness: 0.35, roughness: 0.25, emissive: 0x1a2a3a });
+  const bladeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.006, L - 0.08), steel);
+  bladeMesh.position.z = -(L - 0.08) / 2 - 0.02;
+  const tipGeo = new THREE.ConeGeometry(0.018, 0.08, 4);
+  tipGeo.rotateX(-Math.PI / 2);   // Spitze zeigt nach vorne (-Z)
+  tipGeo.rotateZ(Math.PI / 4);
+  tipGeo.scale(1.4, 0.24, 1);     // flach wie eine Klinge
+  const tip = new THREE.Mesh(tipGeo, steel);
+  tip.position.z = -(L - 0.08) - 0.02 - 0.04;
+  const edge = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.002, L - 0.04), additiveMaterial(SWORD_COLOR, 0.12));
+  edge.position.z = bladeMesh.position.z - 0.02;
+  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.024, 0.026), new THREE.MeshStandardMaterial({ color: 0xc9a04a, metalness: 0.6, roughness: 0.3 }));
+  guard.position.z = -0.008;
+  const gripGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.13, 12);
+  gripGeo.rotateX(Math.PI / 2);
+  const swordGrip = new THREE.Mesh(gripGeo, new THREE.MeshStandardMaterial({ color: 0x4a2e1c, roughness: 0.8 }));
+  swordGrip.position.z = 0.06;
+  const pommel = new THREE.Mesh(new THREE.SphereGeometry(0.02, 12, 8), guard.material);
+  pommel.position.z = 0.13;
+  [bladeMesh, tip, edge].forEach(m => { m.frustumCulled = false; });
+  sword.add(bladeMesh, tip, edge, guard, swordGrip, pommel);
+
+  laser.visible = pistol.visible = sword.visible = false;
+  return {
+    laser: { group: laser, beam, beamGlow, dot },
+    pistol: { group: pistol, gun, muzzle, recoil: 0 },
+    sword: { group: sword, edge, prevBase: new THREE.Vector3(), prevTip: new THREE.Vector3(), hasPrev: false },
+  };
+}
+
+// ================= Laser =================
+const laserSweep = new THREE.Vector3();
+const cutNormal = new THREE.Vector3();
+const handRight = new THREE.Vector3();
+
+function updateLaser(controller, dt, time) {
+  const ud = controller.userData;
+  const L = ud.weapons.laser;
+  L.beam.visible = L.dot.visible = ud.active;
+  readHand(controller);
+  if (!ud.active) {
+    ud.laserPrevDir = null;
+    return;
+  }
+
+  const origin = handPos.clone().addScaledVector(handDir, 0.036);
+  const envDist = environmentDistance(origin, handDir, CFG.laser.range);
+  const hit = raycastObjects(origin, handDir, envDist);
+  const len = hit ? hit.distance : envDist;
+
+  // Strahl auf Trefferlänge strecken, leicht flackern lassen
+  const flicker = 0.8 + Math.random() * 0.4;
+  L.beam.scale.set(flicker, flicker, Math.max(0.01, len));
+  L.dot.position.copy(origin).addScaledVector(handDir, len);
+  if (L.dot.parent !== scene) scene.add(L.dot);
+  L.dot.scale.setScalar(0.7 + Math.random() * 0.6);
+
+  // Schnittebene: enthält den Strahl und die Richtung, in die du ihn ziehst.
+  // Hältst du still, schneidet er senkrecht (Ebene aus Strahl und Controller-Oberseite).
+  handRight.set(1, 0, 0).applyQuaternion(handQuat);
+  if (ud.laserPrevDir) laserSweep.copy(handDir).sub(ud.laserPrevDir);
+  else laserSweep.set(0, 0, 0);
+  if (laserSweep.lengthSq() > 1e-6) cutNormal.crossVectors(handDir, laserSweep).normalize();
+  else cutNormal.copy(handRight);
+  ud.laserPrevDir = (ud.laserPrevDir ?? new THREE.Vector3()).copy(handDir);
+
+  let hitting = false;
+  if (hit) {
+    hitting = true;
+    impulseAt(hit.o.body, handDir, 0.5 * dt * hit.o.body.mass, hit.point);
+    damageObject(hit.o, CFG.laser.dps * dt, hit.point, handDir, cutNormal);
+    emitSparks(hit.point, hit.o.color, 3, 1.5, handDir.clone().negate());
+    emitSparks(hit.point, LASER_COLOR, 2, 1.2);
+  } else if (len < CFG.laser.range - 0.01) {
+    emitSparks(L.dot.position, LASER_COLOR, 1, 0.8);
+  }
+
+  if (time - ud.lastPulse > 60) {
+    ud.lastPulse = time;
+    haptic(controller, hitting ? 0.4 : 0.12, 60);
+  }
+}
+
+// ================= Pistole =================
+const bullets = [];
+const bulletGeo = new THREE.CylinderGeometry(0.004, 0.004, 0.28, 6);
+bulletGeo.rotateX(Math.PI / 2);
+bulletGeo.translate(0, 0, -0.14); // Leuchtspur zieht HINTER dem Geschoss her
+const bulletMat = additiveMaterial(PISTOL_COLOR, 0.95);
+const BACKWARD_Z = new THREE.Vector3(0, 0, 1);
+
+function firePistol(controller) {
+  const ud = controller.userData;
+  readHand(controller);
+  const mesh = new THREE.Mesh(bulletGeo, bulletMat);
+  mesh.frustumCulled = false;
+  const pos = handPos.clone().addScaledVector(handDir, 0.15);
+  mesh.position.copy(pos);
+  mesh.quaternion.setFromUnitVectors(BACKWARD_Z, handDir); // +Z → Flugrichtung, die Spur (-Z) zieht hinterher
+  scene.add(mesh);
+  bullets.push({ pos, dir: handDir.clone(), travelled: 0, mesh });
+  ud.weapons.pistol.recoil = 1;
+  emitSparks(pos, PISTOL_COLOR, 4, 1, handDir);
+  haptic(controller, 0.8, 50);
+}
+
+function removeBullet(i) {
+  scene.remove(bullets[i].mesh);
+  bullets.splice(i, 1);
+}
+
+function updateBullets(dt) {
+  const P = CFG.pistol;
+  const step = P.speed * dt;
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    const envDist = environmentDistance(b.pos, b.dir, step);
+    const hit = raycastObjects(b.pos, b.dir, envDist);
+    if (hit) {
+      impulseAt(hit.o.body, b.dir, P.impulse * Math.min(1, hit.o.body.mass), hit.point);
+      damageObject(hit.o, P.damage, hit.point, b.dir, null);
+      emitSparks(hit.point, hit.o.color, 10, 2, b.dir.clone().negate());
+      removeBullet(i);
+      continue;
+    }
+    if (envDist < step) { // Wand oder Boden
+      emitSparks(b.pos.clone().addScaledVector(b.dir, envDist), PISTOL_COLOR, 8, 1.5, b.dir.clone().negate());
+      removeBullet(i);
+      continue;
+    }
+    b.pos.addScaledVector(b.dir, step);
+    b.travelled += step;
+    b.mesh.position.copy(b.pos);
+    if (b.travelled > P.range) removeBullet(i);
+  }
+}
+
+function updatePistol(controller, dt) {
+  const ud = controller.userData;
+  const G = ud.weapons.pistol;
+  // Trigger gehalten = Dauerfeuer
+  if (ud.active && nowSec - ud.lastShot >= CFG.pistol.cooldown) {
+    ud.lastShot = nowSec;
+    firePistol(controller);
+  }
+  G.recoil = Math.max(0, G.recoil - dt * 10);
+  G.gun.position.z = G.recoil * 0.03;
+  G.gun.rotation.x = G.recoil * 0.3;
+  G.muzzle.visible = G.recoil > 0.5;
+  G.muzzle.scale.setScalar(0.5 + G.recoil);
+}
+
+// ================= Schwert =================
+const bladeBase = new THREE.Vector3();
+const bladeTip = new THREE.Vector3();
+const bladeDir = new THREE.Vector3();
+const baseVel = new THREE.Vector3();
+const tipVel = new THREE.Vector3();
+const pointVel = new THREE.Vector3();
+const closest = new THREE.Vector3();
+const awayDir = new THREE.Vector3();
+const objCenter = new THREE.Vector3();
+
+function updateSword(controller, dt, time) {
+  const ud = controller.userData;
+  const S = ud.weapons.sword;
+  controller.updateMatrixWorld();
+  bladeBase.set(0, 0, -0.03).applyMatrix4(controller.matrixWorld);
+  bladeTip.set(0, 0, -CFG.sword.length - 0.02).applyMatrix4(controller.matrixWorld);
+  if (!S.hasPrev || dt <= 0) {
+    S.prevBase.copy(bladeBase);
+    S.prevTip.copy(bladeTip);
+    S.hasPrev = true;
+    return;
+  }
+  baseVel.copy(bladeBase).sub(S.prevBase).divideScalar(dt);
+  tipVel.copy(bladeTip).sub(S.prevTip).divideScalar(dt);
+  S.prevBase.copy(bladeBase);
+  S.prevTip.copy(bladeTip);
+  bladeDir.copy(bladeTip).sub(bladeBase);
+  const bladeLen = bladeDir.length();
+  bladeDir.divideScalar(bladeLen);
+
+  // Klinge leuchtet bei schnellem Schwung stärker
+  const tipSpeed = tipVel.length();
+  S.edge.material.opacity = 0.12 + Math.min(0.5, tipSpeed / CFG.sword.minSpeed * 0.15);
+
+  let contact = 0;
+  for (const o of [...objects]) {
+    if (o.dead) continue;
+    objCenter.set(o.body.position.x, o.body.position.y, o.body.position.z);
+    const t = THREE.MathUtils.clamp(objCenter.clone().sub(bladeBase).dot(bladeDir), 0, bladeLen);
+    closest.copy(bladeBase).addScaledVector(bladeDir, t);
+    const dist = closest.distanceTo(objCenter);
+    if (dist > o.hitRadius + 0.02) continue;
+
+    pointVel.lerpVectors(baseVel, tipVel, t / bladeLen); // Geschwindigkeit der Klinge an dieser Stelle
+    const speed = pointVel.length();
+    if (speed >= CFG.sword.minSpeed && nowSec >= o.immuneUntil) {
+      // Hieb: Schnittebene enthält Klinge und Schwungrichtung
+      cutNormal.crossVectors(bladeDir, pointVel).normalize();
+      const swingDir = pointVel.clone().normalize();
+      impulseAt(o.body, swingDir, Math.min(speed, 6) * 0.3 * o.body.mass, closest);
+      emitSparks(closest, 0xffffff, 8, 2, swingDir);
+      damageObject(o, CFG.sword.damage * speed / CFG.sword.minSpeed, closest, swingDir, cutNormal);
+      contact = Math.max(contact, 1);
+    } else {
+      // Langsam: Klinge schiebt das Objekt nur beiseite
+      awayDir.copy(objCenter).sub(closest);
+      if (awayDir.lengthSq() < 1e-8) awayDir.copy(pointVel);
+      awayDir.normalize();
+      const want = Math.max(0, pointVel.dot(awayDir)) + 0.3;
+      const b = o.body;
+      const vn = b.velocity.x * awayDir.x + b.velocity.y * awayDir.y + b.velocity.z * awayDir.z;
+      if (vn < want) {
+        const add = want - vn;
+        b.velocity.x += awayDir.x * add; b.velocity.y += awayDir.y * add; b.velocity.z += awayDir.z * add;
+        b.wakeUp();
+      }
+      contact = Math.max(contact, 0.3);
+    }
+  }
+  if (contact >= 1) haptic(controller, 1, 80);
+  else if (contact > 0 && time - ud.lastPulse > 80) {
+    ud.lastPulse = time;
+    haptic(controller, 0.25, 40);
+  }
+}
+
 // ================= Controller (über WebXR) =================
 const modelFactory = new XRControllerModelFactory();
 const controllers = [];
 
 function setMode(controller, mode) {
   const ud = controller.userData;
+  // Winkel/Stärke der Druckwelle bzw. des Ansaugens pro Modus merken
+  if (ud.mode === 'push' || ud.mode === 'pull') ud.settings[ud.mode] = { angle: ud.angle, power: ud.power };
   ud.mode = mode;
   ud.active = false;
-  ud.angle = CFG[mode].angle; // Startwerte; danach per Stick verstellbar
-  ud.power = 1;
-  const color = mode === 'pull' ? PULL_COLOR : PUSH_COLOR;
-  ud.fx.core.material.color.setHex(color);
-  ud.fx.cone.material.color.setHex(color);
+  const repulsor = mode === 'push' || mode === 'pull';
+  if (repulsor) {
+    const s = ud.settings[mode] ?? { angle: CFG[mode].angle, power: 1 }; // Startwerte; danach per Stick verstellbar
+    ud.angle = s.angle;
+    ud.power = s.power;
+    const color = mode === 'pull' ? PULL_COLOR : PUSH_COLOR;
+    ud.fx.core.material.color.setHex(color);
+    ud.fx.cone.material.color.setHex(color);
+  }
+  ud.fx.core.visible = repulsor;
+  ud.fx.cone.visible = false;
+  ud.fx.rings.forEach(r => { r.visible = false; });
+  ud.fx.core.scale.setScalar(1);
+
+  const W = ud.weapons;
+  W.laser.group.visible = mode === 'laser';
+  W.laser.beam.visible = W.laser.dot.visible = false;
+  W.pistol.group.visible = mode === 'pistol';
+  W.sword.group.visible = mode === 'sword';
+  W.sword.hasPrev = false;
+  ud.laserPrevDir = null;
+
+  // Name der Waffe kurz über dem Controller anzeigen
+  ud.labelOverride = WEAPON_NAMES[mode];
+  ud.labelColor = WEAPON_COLORS[mode];
+  ud.showUntil = nowSec + CFG.sticks.labelSeconds;
   ud.fx.labelText = '';
 }
 
@@ -811,9 +1334,11 @@ for (let i = 0; i < 2; i++) {
   const controller = renderer.xr.getController(i); // Zielstrahl-Position/Richtung aus WebXR
   const fx = makeHandFx();
   controller.add(fx.group);
+  const weapons = makeWeapons();
+  controller.add(weapons.laser.group, weapons.pistol.group, weapons.sword.group);
   controller.userData = {
     mode: 'push', active: false, inputSource: null, lastPulse: 0, lastShot: 0,
-    angle: CFG.push.angle, power: 1, showUntil: 0, fx,
+    angle: CFG.push.angle, power: 1, showUntil: 0, fx, weapons, settings: {},
   };
 
   controller.addEventListener('connected', (e) => {
@@ -827,18 +1352,20 @@ for (let i = 0; i < 2; i++) {
 
   controller.addEventListener('selectstart', () => { // Trigger gedrückt
     const ud = controller.userData;
-    if (ud.mode === 'pull') {
-      ud.active = true;
-    } else {
-      const now = performance.now() / 1000;
-      if (now - ud.lastShot >= CFG.push.cooldown) {
-        ud.lastShot = now;
+    if (ud.mode === 'push') {
+      if (nowSec - ud.lastShot >= CFG.push.cooldown) {
+        ud.lastShot = nowSec;
         fireShockwave(controller);
       }
+    } else if (ud.mode !== 'sword') {
+      ud.active = true; // Ansaugen, Laser, Pistole: solange der Trigger gehalten wird
     }
   });
   controller.addEventListener('selectend', () => { controller.userData.active = false; }); // losgelassen
-  controller.addEventListener('squeezestart', () => respawnInFront());                       // Grip
+  controller.addEventListener('squeezestart', () => {                                        // Grip
+    // Mit dem Schwert in der Hand greift man automatisch zu – dann keine neue Mauer
+    if (controller.userData.mode !== 'sword') respawnInFront();
+  });
   scene.add(controller);
 
   const grip = renderer.xr.getControllerGrip(i); // für das 3D-Modell des Controllers
@@ -884,6 +1411,7 @@ const clock = new THREE.Clock();
 renderer.setAnimationLoop((time, frame) => {
   const dt = Math.min(clock.getDelta(), 1 / 30);
   const now = time / 1000;
+  nowSec = now;
 
   detectFloor(frame);
   measureFloorByHitTest(frame);
@@ -900,14 +1428,21 @@ renderer.setAnimationLoop((time, frame) => {
 
   for (const c of controllers) {
     const adjusting = updateStick(c, dt, now);
-    if (c.userData.mode === 'pull') updatePull(c, dt, time, adjusting);
-    else updatePushFx(c, dt, adjusting);
+    switch (c.userData.mode) {
+      case 'pull': updatePull(c, dt, time, adjusting); break;
+      case 'push': updatePushFx(c, dt, adjusting); break;
+      case 'laser': updateLaser(c, dt, time); break;
+      case 'pistol': updatePistol(c, dt); break;
+      case 'sword': updateSword(c, dt, time); break;
+    }
   }
   updateWaves(dt);
+  updateBullets(dt);
 
   world.step(1 / 72, dt, 3);
 
-  for (const { mesh, body } of objects) {
+  for (const o of objects) {
+    const { mesh, body } = o;
     // Sicherheitsnetz: was durch den Boden gerutscht ist, wird wieder daraufgesetzt
     if (body.position.y < floorY - 0.3) {
       body.position.y = floorY + CFG.blockSize;
@@ -916,7 +1451,14 @@ renderer.setAnimationLoop((time, frame) => {
     }
     mesh.position.copy(body.position);
     mesh.quaternion.copy(body.quaternion);
+
+    // Treffer blitzen kurz auf, beschädigte Objekte glühen orange (je weniger Leben, desto stärker)
+    o.flash = Math.max(0, o.flash - dt * 6);
+    const heat = (1 - o.hp / o.maxHp) * 0.6;
+    const g = Math.max(o.flash, heat);
+    mesh.material.emissive.setRGB(g, g * 0.45 + o.flash * 0.4, o.flash * 0.4);
   }
+  updateSparks(dt);
 
   updateHud(now);
   renderer.render(scene, camera);
