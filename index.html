@@ -107,12 +107,13 @@ const CFG = {
   // Jungle-Look: erkannte Möbel und Wände werden mit Moos, Blättern und Ranken bewachsen
   jungle: {
     enabled: true,        // an/aus (oder ?jungle=0 an die Adresse hängen)
+    amount: 2.2,          // Gesamtmenge des Bewuchses (1 = spärlich, 2 = dicht, 3 = Urwald) – wirkt auf alles unten
     mossOpacity: 0.85,    // Deckkraft der Moosschicht auf Tischen, Sofas usw. (0–1)
     leafDensity: 55,      // Blätter pro m² auf waagrechten Gegenständen
     edgeLeaves: 18,       // Blätter pro Meter Kante, die über den Rand hängen
     vineSpacing: 0.3,     // mittlerer Abstand der Ranken, die von Tischkanten hängen (Meter)
     wallVineSpacing: 0.45,// mittlerer Abstand der Lianen an den Wänden (Meter)
-    maxLeaves: 6000,      // Obergrenze für alle Blätter zusammen (Leistung)
+    maxLeaves: 14000,     // Obergrenze für alle Blätter zusammen (Leistung: weniger, falls es ruckelt)
     sway: 1,              // Stärke des Wiegens im Wind (0 = still)
   },
 };
@@ -323,6 +324,7 @@ const wallMatrix = new THREE.Matrix4();
 const wallQuat = new THREE.Quaternion();
 const wallNormal = new THREE.Vector3();
 const wallCenter = new THREE.Vector3();
+const wallPoseTmp = new THREE.Matrix4();
 
 function removeWall(plane) {
   const w = walls.get(plane);
@@ -371,7 +373,7 @@ function addWall(plane, pose) {
   mesh.quaternion.copy(wallQuat);
   wallGroup.add(mesh);
 
-  walls.set(plane, { body, mesh, changed: plane.lastChangedTime });
+  walls.set(plane, { body, mesh, changed: plane.lastChangedTime, pose: wallMatrix.clone() });
 }
 
 function updateWalls(frame) {
@@ -382,9 +384,10 @@ function updateWalls(frame) {
   for (const plane of planes) {
     if (plane.orientation !== 'vertical') continue;
     const known = walls.get(plane);
-    if (known && known.changed === plane.lastChangedTime) continue;
     const pose = frame.getPose(plane.planeSpace, ref);
     if (!pose) continue;
+    // Unverändert und nicht verschoben: nichts zu tun (die Quest korrigiert die Lage manchmal nachträglich)
+    if (known && known.changed === plane.lastChangedTime && !poseMoved(known.pose, wallPoseTmp.fromArray(pose.transform.matrix))) continue;
     removeWall(plane);
     addWall(plane, pose);
   }
@@ -518,7 +521,7 @@ function makeMossTexture() {
 
 // Blatt-Geometrie: Fuß bei y = 0, Spitze bei y = 1, der Länge nach gebogen und an der Mittelrippe leicht geknickt
 function makeLeafGeometry(width, bend, fold) {
-  const geo = new THREE.PlaneGeometry(width, 1, 2, 6);
+  const geo = new THREE.PlaneGeometry(width, 1, 2, 4);
   geo.translate(0, 0.5, 0);
   const pos = geo.attributes.position;
   for (let i = 0; i < pos.count; i++) {
@@ -670,7 +673,7 @@ function decorateHorizontal(deco, plane, matrix, rng) {
   const poly = plane.polygon;
   const label = plane.semanticLabel;
   const J = CFG.jungle;
-  const soft = SOFT_LABELS.has(label) ? 1.5 : 1;
+  const soft = (SOFT_LABELS.has(label) ? 1.5 : 1) * J.amount;
 
   // Moosschicht in Form der Fläche, knapp darüber
   const moss = new THREE.Mesh(makeMossGeometry(poly), mossMat);
@@ -690,7 +693,7 @@ function decorateHorizontal(deco, plane, matrix, rng) {
   const heightAboveFloor = center.y - floorY;
 
   // Pflanzen-Rosetten: von einem Punkt aus wachsen mehrere Blätter in alle Richtungen
-  const clusters = Math.min(60, Math.round(area * J.leafDensity / 7 * soft));
+  const clusters = Math.min(250, Math.round(area * J.leafDensity / 7 * soft));
   for (let k = 0; k < clusters; k++) {
     let x = 0, z = 0, ok = false;
     for (let t = 0; t < 20 && !ok; t++) {
@@ -740,9 +743,9 @@ function decorateHorizontal(deco, plane, matrix, rng) {
       while (t < edgeLen) {
         if (rng() < 0.7) {
           const len = Math.min(heightAboveFloor - 0.05, 0.12 + rng() * 0.45);
-          makeHangingVine(deco, a.clone().lerp(b, t / edgeLen).addScaledVector(perp, -0.01), perp, len, rng, 0.07);
+          makeHangingVine(deco, a.clone().lerp(b, t / edgeLen).addScaledVector(perp, -0.01), perp, len, rng, 0.07 / Math.sqrt(J.amount));
         }
-        t += J.vineSpacing * (0.5 + rng());
+        t += J.vineSpacing / J.amount * (0.5 + rng());
       }
     }
   }
@@ -772,7 +775,7 @@ function decorateVertical(deco, plane, matrix, rng) {
     const edges = [[hMin, yMax, hMax, yMax], [hMin, yMin, hMin, yMax], [hMax, yMin, hMax, yMax]];
     for (const [s0, y0, s1, y1] of edges) {
       const len = Math.hypot(s1 - s0, y1 - y0);
-      for (let k = 0, cnt = Math.round(len * 14); k < cnt; k++) {
+      for (let k = 0, cnt = Math.round(len * 14 * J.amount); k < cnt; k++) {
         const t = rng();
         const p = at(s0 + (s1 - s0) * t, y0 + (y1 - y0) * t, 0.02);
         const dir = new THREE.Vector3().copy(h).multiplyScalar(rng() - 0.5).addScaledVector(UP, rng() - 0.6).addScaledVector(n, 0.4);
@@ -784,20 +787,44 @@ function decorateVertical(deco, plane, matrix, rng) {
 
   // Lianen von oben (unter der Decke)
   const top = Math.min(yMax, floorY + 2.7);
-  let s = hMin + rng() * J.wallVineSpacing;
+  const amt = J.amount;
+  let s = hMin + rng() * J.wallVineSpacing / amt;
   while (s < hMax) {
     const len = Math.min(top - yMin - 0.3, 0.35 + rng() * 1.2);
     if (len > 0.2) {
       const start = at(s, top - rng() * 0.08, 0.015);
-      makeHangingVine(deco, start, n, len, rng, 0.1);
+      makeHangingVine(deco, start, n, len, rng, 0.1 / Math.sqrt(amt));
     }
-    s += J.wallVineSpacing * (0.5 + rng());
+    s += J.wallVineSpacing / amt * (0.5 + rng());
   }
   // Dichter Blätterbehang an der Oberkante
-  for (let k = 0, cnt = Math.round(width * 22); k < cnt; k++) {
+  for (let k = 0, cnt = Math.round(width * 22 * amt); k < cnt; k++) {
     const p = at(hMin + rng() * width, top - rng() * 0.3, 0.02);
     const dir = new THREE.Vector3().copy(h).multiplyScalar((rng() - 0.5) * 1.2).addScaledVector(UP, -0.4 - rng() * 0.6).addScaledVector(n, 0.5 + rng() * 0.5);
     pushLeaf(deco, rng() < 0.75 ? 'leaf' : 'fern', p, dir, n, 0.08 + rng() * 0.09, rng);
+  }
+  // Efeu: Flecken aus flach anliegenden Blättern, die von unten an der Wand hochklettern (unten dichter)
+  const ivyTop = Math.min(top, yMin + 2.2);
+  for (let k = 0, cnt = Math.round(width * 2.2 * amt); k < cnt; k++) {
+    const cs = hMin + rng() * width;
+    const cy = yMin + Math.pow(rng(), 1.6) * (ivyTop - yMin);
+    const r = 0.12 + rng() * 0.25;
+    for (let i = 0, m = 12 + Math.floor(rng() * 14); i < m; i++) {
+      const a = rng() * Math.PI * 2, d = Math.sqrt(rng()) * r;
+      const p = at(cs + Math.cos(a) * d, Math.max(yMin + 0.02, cy + Math.sin(a) * d), 0.01 + rng() * 0.02);
+      const dir = UP.clone().multiplyScalar(rng() - 0.3).addScaledVector(h, (rng() - 0.5) * 1.4).addScaledVector(n, 0.25 + rng() * 0.3);
+      pushLeaf(deco, 'leaf', p, dir, n, 0.08 + rng() * 0.07, rng);
+    }
+  }
+  // Große Blätter (wie Bananenstauden) am Fuß der Wand
+  if (yMin < floorY + 0.4) {
+    for (let k = 0, cnt = Math.round(width * 0.8 * amt); k < cnt; k++) {
+      const base = at(hMin + rng() * width, yMin, 0.06 + rng() * 0.15);
+      for (let i = 0, m = 2 + Math.floor(rng() * 3); i < m; i++) {
+        const dir = UP.clone().addScaledVector(n, 0.25 + rng() * 0.5).addScaledVector(h, (rng() - 0.5) * 1.2);
+        pushLeaf(deco, 'leaf', base, dir, n, 0.3 + rng() * 0.3, rng);
+      }
+    }
   }
   // Farne und Gras am Fuß der Wand
   if (yMin < floorY + 0.4) {
@@ -810,7 +837,7 @@ function decorateVertical(deco, plane, matrix, rng) {
         const dir = UP.clone().addScaledVector(n, 0.15 + rng() * 0.45).addScaledVector(h, (rng() - 0.5) * 1.1);
         pushLeaf(deco, fern ? 'fern' : 'grass', base, dir, n, fern ? 0.3 + rng() * 0.25 : 0.15 + rng() * 0.12, rng);
       }
-      t += 0.12 + rng() * 0.3;
+      t += (0.12 + rng() * 0.3) / amt;
     }
   }
 }
@@ -828,6 +855,11 @@ function decoratePlane(plane, matrix) {
     deco.group.add(new THREE.Mesh(merged, vineMat));
   }
   deco.vines = null;
+  // Gebaut wird in der Lage von jetzt; verschiebt die Quest die Fläche später, wandert alles mit (siehe followPose)
+  deco.pose = matrix.clone();
+  deco.baseInv = matrix.clone().invert();
+  deco.delta = new THREE.Matrix4();
+  deco.group.matrixAutoUpdate = false;
   jungleGroup.add(deco.group);
   jungleDecos.set(plane, deco);
   jungleDirty = true;
@@ -852,14 +884,16 @@ function rebuildLeaves() {
   for (const kind of LEAF_KINDS) {
     if (leafMeshes[kind]) { jungleGroup.remove(leafMeshes[kind]); leafMeshes[kind].dispose(); leafMeshes[kind] = null; }
     const list = [];
-    for (const d of jungleDecos.values()) for (const l of d.leaves[kind]) list.push(l);
+    for (const d of jungleDecos.values()) for (const l of d.leaves[kind]) list.push([l, d.delta]);
     const count = Math.min(list.length, budget);
     budget -= count;
     if (count === 0) continue;
     const mesh = new THREE.InstancedMesh(leafGeos[kind], leafMats[kind], count);
+    const m = new THREE.Matrix4();
     for (let i = 0; i < count; i++) {
-      mesh.setMatrixAt(i, list[i].m);
-      mesh.setColorAt(i, list[i].c);
+      const [l, delta] = list[i];
+      mesh.setMatrixAt(i, delta ? m.multiplyMatrices(delta, l.m) : l.m);
+      mesh.setColorAt(i, l.c);
     }
     mesh.instanceMatrix.needsUpdate = true;
     mesh.instanceColor.needsUpdate = true;
@@ -884,6 +918,24 @@ function wantsJungle(plane, matrix) {
   return true;
 }
 
+// Hat sich die Lage einer Fläche merklich verändert (mehr als 5 mm oder ca. 0,5°)?
+const _pa = new THREE.Vector3(), _pb = new THREE.Vector3(), _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion(), _sc = new THREE.Vector3();
+function poseMoved(a, b) {
+  a.decompose(_pa, _qa, _sc);
+  b.decompose(_pb, _qb, _sc);
+  return _pa.distanceToSquared(_pb) > 0.005 * 0.005 || Math.abs(_qa.dot(_qb)) < 0.99999;
+}
+
+// Dekoration an die aktuelle Lage der Fläche anpassen, ohne sie neu wachsen zu lassen
+function followPose(deco, matrix) {
+  if (!deco.pose || !poseMoved(deco.pose, matrix)) return;
+  deco.pose.copy(matrix);
+  deco.delta.multiplyMatrices(matrix, deco.baseInv);
+  deco.group.matrix.copy(deco.delta);
+  deco.group.matrixWorldNeedsUpdate = true;
+  jungleDirty = true;
+}
+
 const jungleMatrix = new THREE.Matrix4();
 function updateJungle(frame, now) {
   jungleTime.value = now;
@@ -894,16 +946,16 @@ function updateJungle(frame, now) {
     const ref = renderer.xr.getReferenceSpace();
     for (const plane of planes) {
       const known = jungleDecos.get(plane);
-      if (known && known.changed === plane.lastChangedTime) continue;
       const pose = frame.getPose(plane.planeSpace, ref);
       if (!pose) continue;
       jungleMatrix.fromArray(pose.transform.matrix);
+      if (known && known.changed === plane.lastChangedTime) { followPose(known, jungleMatrix); continue; }
       removeDeco(plane);
       if (wantsJungle(plane, jungleMatrix)) decoratePlane(plane, jungleMatrix);
       else jungleDecos.set(plane, { group: new THREE.Group(), leaves: { leaf: [], fern: [], grass: [] }, changed: plane.lastChangedTime });
     }
   }
-  if (jungleDirty && now - jungleLastRebuild > 0.5) {
+  if (jungleDirty && now - jungleLastRebuild > 0.25) {
     jungleDirty = false;
     jungleLastRebuild = now;
     rebuildLeaves();
