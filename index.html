@@ -37,11 +37,10 @@
   <p>Linker Trigger halten: ansaugen · Rechter Trigger drücken: Druckwelle · Grip halten: Schutzschild · A oder X 1 Sekunde halten: neue Mauer</p>
   <p>Sticks: links/rechts = Öffnungswinkel, oben/unten = Stärke</p>
   <p>Blöcke schweben? Controller auf den Boden halten und A oder X drücken.</p>
-  <p>B oder Y kurz drücken: Diagnose-Anzeige ein/aus</p>
+  <p>B oder Y drücken: Pause-Menü (mit Controller zeigen und Trigger drücken)</p>
   <p>Stick hineindrücken: Waffe wechseln (Druckwelle → Ansaugen → Laser → Pistole → Schwert)</p>
-  <p>B oder Y 1 Sekunde halten: Spielmodus wechseln (Sandkasten → Endlos → Wellen)</p>
   <p>Sandkasten: A oder X mit erhobener Hand ruft einen Gegner</p>
-  <p>Jungle-Look: Möbel und Wände aus dem Raumscan wachsen zu (Vorschau am PC: <code>?jungledemo</code>)</p>
+  <p>Jungle-Look: Möbel und Wände aus dem Raumscan wachsen zu – auf der Quest 3 auch auf der genauen Form aus dem Raum-Mesh (Vorschau am PC: <code>?jungledemo</code>)</p>
   <div id="menu">
     <h2>Einstellungen</h2>
     <div class="row"><span class="lbl">Spielmodus</span>
@@ -58,6 +57,8 @@
     <div class="row"><span class="lbl">Spielfeld</span>
       <label><input type="checkbox" id="optBlocks"> Klötze-Mauer</label>
       <label><input type="checkbox" id="optJungle"> Jungle-Look</label>
+      <label><input type="checkbox" id="optOcclusion"> Verdeckung durch echte Möbel</label>
+      <label><input type="checkbox" id="optContours"> Konturen des Raumscans zeigen</label>
     </div>
     <div class="row"><span class="lbl">Ton</span>
       <label><input type="checkbox" id="optSound"> Geräusche</label>
@@ -179,6 +180,16 @@ const CFG = {
     maxLeaves: 14000,     // Obergrenze für alle Blätter zusammen (Leistung: weniger, falls es ruckelt)
     sway: 1,              // Stärke des Wiegens im Wind (0 = still)
   },
+  // Raum-Mesh (genaue Form von Möbeln und Wänden aus dem Raumscan der Quest 3, nicht nur Rechtecke)
+  room: {
+    skinOpacity: 0.9,     // Deckkraft der Moosschicht, die sich über die echte Form legt (0–1)
+    occlusionOffset: 0.03,// so weit (Meter) liegt die unsichtbare Verdeckungs-Hülle hinter der echten Oberfläche
+    contourAngle: 32,     // Kanten mit mehr als so viel Grad Knick werden als Kontur gezeichnet
+    topLeaves: 16,        // Blätter pro m² auf allem, was nach oben zeigt (Möbel, Kisten, Fensterbänke …)
+    sideIvy: 9,           // Efeublätter pro m² an senkrechten Flächen (unten dichter)
+    baseFerns: 5,         // Farne/Gras pro m² am Fuß von Wänden und Möbeln
+    maxLeaves: 7000,      // Obergrenze für Blätter auf dem Raum-Mesh
+  },
 };
 const urlParams = new URLSearchParams(location.search);
 
@@ -188,6 +199,8 @@ const SETTINGS = {
   enemies: { slime: true, golem: true, drone: true, ufo: true },
   blocks: true,   // Klötze-Mauer aufbauen
   jungle: true,
+  occlusion: true,  // echte Möbel/Wände verdecken Gegner und Effekte
+  contours: false,  // Kanten des Raumscans leuchtend zeigen
   sound: true,
   volume: 0.7,
 };
@@ -282,11 +295,11 @@ scene.add(marker);
 const hud = (() => {
   const canvas = document.createElement('canvas');
   canvas.width = 640;
-  canvas.height = 260;
+  canvas.height = 320;
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.32, 0.13),
+    new THREE.PlaneGeometry(0.32, 0.16),
     new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false, depthWrite: false })
   );
   mesh.position.set(0, -0.14, -0.5);
@@ -315,15 +328,16 @@ function updateHud(now) {
 
   const lines = [
     `Boden: ${floorSource}  y = ${floorY.toFixed(2)} m   Flächen: ${planeCount < 0 ? 'keine Raumdaten' : planeCount}${floorPlaneSeen ? ' (Boden erkannt)' : ''}`,
-    `Wände: ${walls.size}   Scan ${planeFloorY === null ? '–' : planeFloorY.toFixed(2)}  Tiefe ${hitFloorY === null ? '–' : hitFloorY.toFixed(2)} (${hitSamples.length})  Begr. 0.00`,
+    `Wände: ${walls.size}   Scan ${planeFloorY === null ? '–' : planeFloorY.toFixed(2)}  Tiefe ${hitFloorY === null ? '–' : hitFloorY.toFixed(2)} (${hitSamples.length})`,
+    `Meshes: ${meshCount < 0 ? 'keine' : meshCount}  Raum-Mesh: ${globalMeshTris ? globalMeshTris + ' Dreiecke' : 'nein'}  Jungle: ${CFG.jungle.enabled ? [...jungleDecos.values()].filter(d => !d.rejected).length + ' Teile' : 'aus'}`,
     `Kopf: x ${headPos.x.toFixed(2)}  y ${headPos.y.toFixed(2)}  z ${headPos.z.toFixed(2)}   Abstand Ring: ${toMarker.toFixed(2)} m`,
     `Blöcke: ${objects.length}  Gegner: ${enemies.length}   max. bewegt: ${maxMoved.toFixed(2)} m   unter Boden: ${belowFloor}`,
   ];
   const ctx = hud.canvas.getContext('2d');
-  ctx.clearRect(0, 0, 640, 260);
+  ctx.clearRect(0, 0, 640, 320);
   ctx.fillStyle = 'rgba(10, 14, 24, 0.75)';
   ctx.beginPath();
-  ctx.roundRect(2, 2, 636, 256, 16);
+  ctx.roundRect(2, 2, 636, 316, 16);
   ctx.fill();
   ctx.fillStyle = '#e8f0ff';
   ctx.font = '26px ui-monospace, monospace';
@@ -965,6 +979,8 @@ function removeDeco(plane) {
 
 function clearJungle() {
   for (const plane of [...jungleDecos.keys()]) removeDeco(plane);
+  rebuildLeaves(); // sofort, auch wenn der Jungle danach aus ist
+  jungleDirty = false;
 }
 
 // Alle Blätter aller Flächen in je ein InstancedMesh pro Sorte packen
@@ -973,7 +989,8 @@ function rebuildLeaves() {
   for (const kind of LEAF_KINDS) {
     if (leafMeshes[kind]) { jungleGroup.remove(leafMeshes[kind]); leafMeshes[kind].dispose(); leafMeshes[kind] = null; }
     const list = [];
-    for (const d of jungleDecos.values()) for (const l of d.leaves[kind]) list.push([l, d.delta]);
+    for (const d of jungleDecos.values()) if (!d.isMesh) for (const l of d.leaves[kind]) list.push([l, d.delta]);
+    for (const d of jungleDecos.values()) if (d.isMesh) for (const l of d.leaves[kind]) list.push([l, d.delta]);
     const count = Math.min(list.length, budget);
     budget -= count;
     if (count === 0) continue;
@@ -1031,17 +1048,24 @@ function updateJungle(frame, now) {
   if (!CFG.jungle.enabled) return;
   const planes = frame?.detectedPlanes;
   if (planes) {
-    for (const plane of [...jungleDecos.keys()]) if (!plane.isDemo && !planes.has(plane)) removeDeco(plane);
+    for (const [plane, d] of [...jungleDecos]) if (!plane.isDemo && !d.isMesh && !planes.has(plane)) removeDeco(plane);
     const ref = renderer.xr.getReferenceSpace();
     for (const plane of planes) {
       const known = jungleDecos.get(plane);
       const pose = frame.getPose(plane.planeSpace, ref);
       if (!pose) continue;
       jungleMatrix.fromArray(pose.transform.matrix);
-      if (known && known.changed === plane.lastChangedTime) { followPose(known, jungleMatrix); continue; }
+      if (known && known.changed === plane.lastChangedTime) {
+        // Abgelehnte Flächen alle 2 Sekunden neu prüfen (Kopf- und Bodenhöhe stehen am Anfang noch nicht sicher fest)
+        if (known.rejected && now - known.checked > 2) {
+          known.checked = now;
+          if (wantsJungle(plane, jungleMatrix)) { removeDeco(plane); decoratePlane(plane, jungleMatrix); }
+        } else followPose(known, jungleMatrix);
+        continue;
+      }
       removeDeco(plane);
       if (wantsJungle(plane, jungleMatrix)) decoratePlane(plane, jungleMatrix);
-      else jungleDecos.set(plane, { group: new THREE.Group(), leaves: { leaf: [], fern: [], grass: [] }, changed: plane.lastChangedTime });
+      else jungleDecos.set(plane, { group: new THREE.Group(), leaves: { leaf: [], fern: [], grass: [] }, changed: plane.lastChangedTime, rejected: true, checked: now });
     }
   }
   if (jungleDirty && now - jungleLastRebuild > 0.25) {
@@ -1059,6 +1083,295 @@ function jungleDemo() {
   demo('horizontal', 'couch', rect(1.6, 0.6), new THREE.Matrix4().makeTranslation(1.3, 0.45, -2.2));
   demo('vertical', 'wall', rect(5, 2.6), new THREE.Matrix4().makeTranslation(0, 1.3, -3).multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2)));
   demo('vertical', 'door', rect(0.9, 2.0), new THREE.Matrix4().makeTranslation(2.0, 1.0, -2.99).multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2)));
+  // dazu ein Raum-Mesh wie von der Quest 3 (genaue Formen statt Rechtecke)
+  setTimeout(() => {
+    const m = demoRoomMesh();
+    buildRoomMesh(m, new THREE.Matrix4());
+    decorateRoomMesh(m, roomMeshes.get(m).geo, new THREE.Matrix4());
+  });
+}
+
+// ================= Raum-Mesh (WebXR mesh-detection) =================
+// Die Quest 3 liefert neben den Rechteck-Flächen auch das echte Dreiecksnetz des Raums ("global mesh") –
+// mit der genauen Form von Sofa, Stühlen, Kisten, Pflanzen usw. Daraus entstehen:
+//  - eine Moos-/Efeu-Haut, die sich genau über die echten Formen legt (Konturen werden sichtbar)
+//  - Blätter, Efeu und Farne, die auf den echten Formen wachsen
+//  - eine unsichtbare Verdeckungs-Hülle: Gegner hinter dem Sofa sind wirklich dahinter
+//  - auf Wunsch leuchtende Konturlinien entlang der Kanten
+const roomGroup = new THREE.Group();
+scene.add(roomGroup);
+const roomMeshes = new Map(); // XRMesh (oder Demo) -> { group, skin, occluder, contour, changed, global, tris, pose }
+let meshCount = -1;           // -1 = keine Mesh-Daten (nicht unterstützt / keine Erlaubnis)
+let globalMeshTris = 0;
+
+const occluderMat = new THREE.ShaderMaterial({
+  vertexShader: `
+    void main() {
+      vec3 p = position - normal * ${CFG.room.occlusionOffset.toFixed(3)};
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+    }`,
+  fragmentShader: `void main() { gl_FragColor = vec4(0.0); }`,
+  colorWrite: false,
+  side: THREE.DoubleSide,
+});
+
+const skinTex = makeMossTexture();
+skinTex.repeat.set(1, 1);
+const skinMat = new THREE.ShaderMaterial({
+  uniforms: { uMoss: { value: skinTex }, uFloor: { value: 0 }, uOpacity: { value: CFG.room.skinOpacity } },
+  vertexShader: `
+    varying vec3 vW;
+    varying vec3 vN;
+    void main() {
+      vec4 w = modelMatrix * vec4(position, 1.0);
+      vW = w.xyz;
+      vN = normalize(mat3(modelMatrix) * normal);
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: `
+    uniform sampler2D uMoss;
+    uniform float uFloor;
+    uniform float uOpacity;
+    varying vec3 vW;
+    varying vec3 vN;
+    float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+    float noise(vec3 x) {
+      vec3 i = floor(x), f = fract(x);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+                 mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+    }
+    void main() {
+      vec3 n = normalize(vN);
+      float h = vW.y - uFloor;
+      // Textur von drei Seiten projiziert, damit sie auf jeder Form ohne Verzerrung liegt
+      vec3 bw = pow(abs(n), vec3(4.0));
+      bw /= bw.x + bw.y + bw.z;
+      vec2 s = vec2(2.2);
+      vec4 tx = texture2D(uMoss, vW.zy * s) * bw.x + texture2D(uMoss, vW.xz * s) * bw.y + texture2D(uMoss, vW.xy * s) * bw.z;
+      float nz = noise(vW * 2.5) * 0.65 + noise(vW * 7.0) * 0.35;
+      float a = 0.0;
+      if (n.y > 0.55) {
+        // nach oben: Möbel dicht bemoost, der Boden nur fleckig
+        a = h > 0.1 ? smoothstep(0.25, 0.45, nz + 0.2) : smoothstep(0.6, 0.75, nz) * 0.75;
+      } else if (n.y > -0.35) {
+        // steil: wächst vom Boden aus hoch, oben nur noch einzelne Flecken
+        float grow = 1.0 - smoothstep(0.1, 1.7, h);
+        a = smoothstep(0.6, 0.76, nz + grow * 0.5);
+        // ein Saum aus Moos dort, wo es auf den Boden trifft
+        a = max(a, 1.0 - smoothstep(0.0, 0.12 + nz * 0.1, h));
+      }
+      a *= clamp(tx.a * 1.4, 0.0, 1.0) * uOpacity;
+      if (a < 0.02) discard;
+      vec3 col = tx.rgb * (0.75 + 0.35 * max(n.y, 0.0)) * (0.85 + 0.3 * nz);
+      gl_FragColor = vec4(col, a);
+      #include <colorspace_fragment>
+    }`,
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+});
+
+const contourMat = new THREE.LineBasicMaterial({ color: 0x7dffd8, transparent: true, opacity: 0.7, depthWrite: false });
+
+const isGlobalMesh = (m, tris) => m.semanticLabel === 'global mesh' || (!m.semanticLabel && tris > 2000);
+
+// Dreiecksnetz der Quest in eine three.js-Geometrie umwandeln (flache Normalen: harte Kanten bleiben hart)
+function meshGeometry(vertices, indices, global) {
+  const idx = new Uint32Array(indices);
+  const pos = new Float32Array(vertices);
+  if (global) {
+    // Die Normalen sollen in den Raum zeigen: der Boden (tiefste Dreiecke) muss nach oben zeigen, sonst umdrehen
+    let minY = Infinity;
+    for (let i = 1; i < pos.length; i += 3) minY = Math.min(minY, pos[i]);
+    let vote = 0;
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    for (let i = 0; i < idx.length; i += 3) {
+      a.fromArray(pos, idx[i] * 3); b.fromArray(pos, idx[i + 1] * 3); c.fromArray(pos, idx[i + 2] * 3);
+      if (Math.max(a.y, b.y, c.y) > minY + 0.1) continue;
+      vote += b.sub(a).cross(c.sub(a)).y;
+    }
+    if (vote < 0) for (let i = 0; i < idx.length; i += 3) { const t = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = t; }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  const flat = g.toNonIndexed();
+  g.dispose();
+  flat.computeVertexNormals();
+  flat.computeBoundingSphere();
+  return flat;
+}
+
+// Blätter, Efeu und Farne auf den echten Formen verteilen (in Weltkoordinaten, wie bei den Flächen)
+function decorateRoomMesh(key, geo, matrix) {
+  const R = CFG.room, amt = CFG.jungle.amount;
+  const deco = { group: new THREE.Group(), leaves: { leaf: [], fern: [], grass: [] }, isMesh: true };
+  const rng = makeRng(geo.attributes.position.count * 2654435761);
+  const pos = geo.attributes.position;
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), n = new THREE.Vector3(), p = new THREE.Vector3(), h = new THREE.Vector3();
+  camera.getWorldPosition(headPos);
+  const ceilingGuess = Math.max(headPos.y + 0.3, floorY + 1.9);
+  let total = 0;
+  const point = () => { // zufälliger Punkt im Dreieck
+    let u = rng(), v = rng();
+    if (u + v > 1) { u = 1 - u; v = 1 - v; }
+    return p.copy(a).addScaledVector(e1, u).addScaledVector(e2, v);
+  };
+  for (let i = 0; i < pos.count && total < R.maxLeaves; i += 3) {
+    a.fromBufferAttribute(pos, i).applyMatrix4(matrix);
+    b.fromBufferAttribute(pos, i + 1).applyMatrix4(matrix);
+    c.fromBufferAttribute(pos, i + 2).applyMatrix4(matrix);
+    e1.subVectors(b, a); e2.subVectors(c, a);
+    n.crossVectors(e1, e2);
+    const area = n.length() / 2;
+    if (area < 1e-5) continue;
+    n.normalize();
+    const cy = (a.y + b.y + c.y) / 3;
+    const hgt = cy - floorY;
+    const spawn = (expected, fn) => {
+      let k = Math.floor(expected) + (rng() < expected % 1 ? 1 : 0);
+      for (; k > 0; k--) { fn(point()); total++; }
+    };
+    if (n.y > 0.7) {
+      if (hgt < 0.1 || cy > ceilingGuess) continue; // Boden und Decke nicht
+      spawn(area * R.topLeaves * amt, (q) => {
+        const dir = randomHorizontal(rng, h).addScaledVector(UP, 0.15 + rng() * 0.5);
+        pushLeaf(deco, rng() < 0.85 ? 'leaf' : 'fern', q.clone().addScaledVector(n, 0.008), dir, n, 0.06 + rng() * 0.08, rng);
+      });
+    } else if (Math.abs(n.y) < 0.4) {
+      h.crossVectors(UP, n).normalize();
+      // Efeu, unten dichter
+      const grow = Math.max(0, 1 - hgt / 1.8);
+      spawn(area * R.sideIvy * amt * grow * grow, (q) => {
+        const dir = UP.clone().multiplyScalar(rng() - 0.3).addScaledVector(h, (rng() - 0.5) * 1.4).addScaledVector(n, 0.25 + rng() * 0.3);
+        pushLeaf(deco, 'leaf', q.clone().addScaledVector(n, 0.01 + rng() * 0.015), dir, n, 0.06 + rng() * 0.06, rng);
+      });
+      // Farne und Gras am Fuß
+      if (Math.min(a.y, b.y, c.y) < floorY + 0.12) {
+        spawn(area * R.baseFerns * amt, (q) => {
+          const base = q.clone().setY(floorY).addScaledVector(n, 0.04 + rng() * 0.1);
+          const fern = rng() < 0.5;
+          for (let j = 0, m = fern ? 3 : 2; j < m; j++) {
+            const dir = UP.clone().addScaledVector(n, 0.2 + rng() * 0.5).addScaledVector(h, (rng() - 0.5) * 1.1);
+            pushLeaf(deco, fern ? 'fern' : 'grass', base, dir, n, fern ? 0.22 + rng() * 0.2 : 0.12 + rng() * 0.1, rng);
+          }
+        });
+      }
+    }
+  }
+  deco.pose = matrix.clone();
+  deco.baseInv = matrix.clone().invert();
+  deco.delta = new THREE.Matrix4();
+  deco.group.matrixAutoUpdate = false;
+  jungleGroup.add(deco.group);
+  jungleDecos.set(key, deco);
+  jungleDirty = true;
+}
+
+function removeRoomMesh(key) {
+  const r = roomMeshes.get(key);
+  if (!r) return;
+  roomGroup.remove(r.group);
+  r.group.traverse(o => { if (o.geometry) o.geometry.dispose(); });
+  roomMeshes.delete(key);
+  removeDeco(key);
+}
+
+function clearRoomMeshes() {
+  for (const key of [...roomMeshes.keys()]) removeRoomMesh(key);
+  meshCount = -1;
+  globalMeshTris = 0;
+}
+
+function buildRoomMesh(key, matrix) {
+  removeRoomMesh(key);
+  const tris = key.indices.length / 3;
+  const global = isGlobalMesh(key, tris);
+  const r = { group: new THREE.Group(), changed: key.lastChangedTime, global, tris, pose: matrix.clone(), geo: null };
+  r.group.matrixAutoUpdate = false;
+  r.group.matrix.copy(matrix);
+  roomGroup.add(r.group);
+  roomMeshes.set(key, r);
+  if (tris === 0) return;
+  const geo = meshGeometry(key.vertices, key.indices, global);
+  r.geo = geo;
+  if (global) {
+    r.occluder = new THREE.Mesh(geo, occluderMat);
+    r.occluder.renderOrder = -10; // zuerst zeichnen: füllt nur die Tiefe
+    r.skin = new THREE.Mesh(geo, skinMat);
+    r.skin.renderOrder = 1;
+    r.group.add(r.occluder, r.skin);
+  }
+  // Konturen: für das Raum-Mesh und für die Möbel-Quader
+  r.contour = new THREE.LineSegments(new THREE.EdgesGeometry(geo, CFG.room.contourAngle), contourMat);
+  r.group.add(r.contour);
+  applyRoomVisibility(r);
+}
+
+function applyRoomVisibility(r) {
+  if (r.occluder) r.occluder.visible = SETTINGS.occlusion;
+  if (r.skin) r.skin.visible = CFG.jungle.enabled;
+  if (r.contour) r.contour.visible = SETTINGS.contours && (r.global || !hasGlobalMesh());
+}
+const hasGlobalMesh = () => { for (const r of roomMeshes.values()) if (r.global) return true; return false; };
+function applyAllRoomVisibility() { for (const r of roomMeshes.values()) applyRoomVisibility(r); }
+
+const roomMatrix = new THREE.Matrix4();
+function updateRoomMeshes(frame, now) {
+  skinMat.uniforms.uFloor.value = floorY;
+  const meshes = frame?.detectedMeshes;
+  if (!meshes) return;
+  meshCount = meshes.size;
+  for (const key of [...roomMeshes.keys()]) if (!key.isDemo && !meshes.has(key)) removeRoomMesh(key);
+  const ref = renderer.xr.getReferenceSpace();
+  let tris = 0;
+  for (const m of meshes) {
+    const pose = frame.getPose(m.meshSpace, ref);
+    if (!pose) continue;
+    roomMatrix.fromArray(pose.transform.matrix);
+    let r = roomMeshes.get(m);
+    if (!r || r.changed !== m.lastChangedTime) {
+      buildRoomMesh(m, roomMatrix);
+      r = roomMeshes.get(m);
+    } else if (poseMoved(r.pose, roomMatrix)) {
+      r.pose.copy(roomMatrix);
+      r.group.matrix.copy(roomMatrix);
+      r.group.matrixWorldNeedsUpdate = true;
+      const d = jungleDecos.get(m);
+      if (d) followPose(d, roomMatrix);
+    }
+    if (r.global) tris += r.tris;
+  }
+  globalMeshTris = tris;
+  // Bewuchs auf dem Raum-Mesh erst, wenn der Boden bekannt ist (die Farne stehen auf dem Boden)
+  if (CFG.jungle.enabled && (floorSource !== 'none' || now - sessionStart > 3)) {
+    for (const [key, r] of roomMeshes) if (r.global && r.geo && !jungleDecos.has(key)) decorateRoomMesh(key, r.geo, r.pose);
+  }
+}
+
+// Demo-Raum für die Vorschau am PC: Wände, Boden, ein Tisch mit Beinen, ein Sessel und eine Kiste als ein einziges Netz
+function demoRoomMesh() {
+  const parts = [];
+  const box = (w, h, d, x, y, z, inward = false) => {
+    const g = new THREE.BoxGeometry(w, h, d).toNonIndexed();
+    g.deleteAttribute('uv'); g.deleteAttribute('normal');
+    if (inward) { const p = g.attributes.position.array; for (let i = 0; i < p.length; i += 9) for (let k = 0; k < 3; k++) { const t = p[i + 3 + k]; p[i + 3 + k] = p[i + 6 + k]; p[i + 6 + k] = t; } }
+    g.translate(x, y, z);
+    parts.push(g);
+  };
+  box(6, 2.6, 6, 0, 1.3, 0, true);                      // Raum (Wände, Boden, Decke)
+  box(1.2, 0.04, 0.7, -0.9, 0.73, -1.9);                // Tischplatte
+  for (const [x, z] of [[-1.45, -2.2], [-0.35, -2.2], [-1.45, -1.6], [-0.35, -1.6]]) box(0.05, 0.71, 0.05, x, 0.355, z);
+  box(0.8, 0.42, 0.8, 1.4, 0.21, -2.1);                 // Sessel: Sitz
+  box(0.8, 0.5, 0.18, 1.4, 0.67, -2.41);                //          Lehne
+  box(0.18, 0.2, 0.8, 1.09, 0.52, -2.1); box(0.18, 0.2, 0.8, 1.71, 0.52, -2.1); // Armlehnen
+  box(0.5, 0.35, 0.4, 0.3, 0.175, -2.78);                // Kiste an der Wand
+  const merged = mergeGeometries(parts);
+  const vertices = merged.attributes.position.array;
+  const indices = new Uint32Array(vertices.length / 3).map((_, i) => i);
+  return { isDemo: true, semanticLabel: 'global mesh', vertices, indices, lastChangedTime: 0 };
 }
 
 // ---- Live-Messung des Bodens per Hit-Test (Quest 3: Tiefensensor) ----
@@ -1515,6 +1828,7 @@ const sfx = (() => {
 
   return {
     resume() { if (ensure() && ctx.state !== 'running') ctx.resume(); },
+    suspend(on) { if (!ctx) return; if (on) ctx.suspend(); else ctx.resume(); },
     state: () => ctx?.state ?? 'none',
     applyVolume,
     // Hörer = dein Kopf; Geräusche an Objekten wandern mit
@@ -1836,20 +2150,7 @@ function updateStick(controller, dt, now) {
   }
   ud.prevA = buttonA;
 
-  // B- bzw. Y-Taste: Diagnose-Anzeige ein/aus
-  const buttonB = ud.inputSource?.gamepad?.buttons?.[5]?.pressed ?? false;
-  if (buttonB && !ud.prevB) { ud.bDown = now; ud.bLong = false; }
-  if (buttonB && !ud.bLong && now - ud.bDown > 0.8) { // lang gehalten: nächster Spielmodus
-    ud.bLong = true;
-    setGameMode(GAME_MODES[(GAME_MODES.indexOf(game.mode) + 1) % GAME_MODES.length]);
-    haptic(controller, 0.8, 120);
-  }
-  if (!buttonB && ud.prevB && !ud.bLong) { // kurz gedrückt: Diagnose-Anzeige
-    hud.mesh.visible = !hud.mesh.visible;
-    marker.visible = hud.mesh.visible;
-    wallGroup.visible = hud.mesh.visible;
-  }
-  ud.prevB = buttonB;
+  // B- bzw. Y-Taste: Pause-Menü (siehe pollPauseButtons)
 
   const fx = ud.fx;
   const adjusting = now < ud.showUntil;
@@ -3632,7 +3933,7 @@ function updateGameUi(dt) {
   let text;
   if (game.mode === 'sandbox') {
     const types = enabledEnemyTypes();
-    text = `Sandkasten  ·  A/X: ${ENEMY_NAMES[types[game.sandboxType % types.length]]} rufen  ·  B/Y halten: Modus`;
+    text = `Sandkasten  ·  A/X: ${ENEMY_NAMES[types[game.sandboxType % types.length]]} rufen  ·  B/Y: Pause`;
   } else if (game.mode === 'endless') {
     text = `Endlos  ·  ${game.score} Punkte  ·  Rekord ${loadHighscoreCached('endless')}`;
   } else {
@@ -3721,6 +4022,13 @@ for (let i = 0; i < 2; i++) {
     shield: makeShield(),
   };
   controller.add(controller.userData.shield.mesh);
+  const pointer = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)]),
+    new THREE.LineBasicMaterial({ color: 0x7dffd8, transparent: true, opacity: 0.8 })
+  );
+  pointer.visible = false;
+  controller.userData.pointer = pointer;
+  controller.add(pointer);
 
   controller.addEventListener('connected', (e) => {
     controller.userData.inputSource = e.data;
@@ -3733,6 +4041,7 @@ for (let i = 0; i < 2; i++) {
 
   controller.addEventListener('selectstart', () => { // Trigger gedrückt
     const ud = controller.userData;
+    if (pause.active) { pauseClick(controller); return; }
     if (ud.mode === 'push') {
       if (nowSec - ud.lastShot >= CFG.push.cooldown) {
         ud.lastShot = nowSec;
@@ -3755,9 +4064,216 @@ for (let i = 0; i < 2; i++) {
   controllers.push(controller);
 }
 
+// ================= Pause-Menü =================
+// B oder Y drücken: Spiel friert ein (Gegner, Laser, Physik, Wellen-Timer), vor dir erscheint ein Menü.
+// Mit dem Controller auf einen Knopf zeigen und Trigger drücken. Öffnet sich auch, wenn du die Quest-Taste drückst.
+const pause = (() => {
+  const W = 1024, H = 960;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const panel = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.8, 0.8 * H / W),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false, depthWrite: false })
+  );
+  panel.renderOrder = 1000;
+  panel.visible = false;
+  scene.add(panel);
+  return { active: false, panel, canvas, texture, W, H, hover: -1, note: '', noteUntil: 0, lastDraw: 0, scanUsed: false };
+})();
+let pausedTime = 0; // aufsummierte Pausenzeit: die Spielzeit (nowSec) steht in der Pause still
+
+const onOff = (v) => v ? 'an' : 'aus';
+const PAUSE_BUTTONS = [
+  { id: 'resume', label: () => 'Weiter', main: true },
+  { id: 'restart', label: () => 'Neu starten' },
+  { id: 'mode', label: () => 'Modus: ' + GAME_NAMES[game.mode] },
+  { id: 'wall', label: () => 'Neue Mauer' },
+  { id: 'jungle', label: () => 'Jungle: ' + onOff(CFG.jungle.enabled) },
+  { id: 'occlusion', label: () => 'Verdeckung: ' + onOff(SETTINGS.occlusion) },
+  { id: 'contours', label: () => 'Konturen: ' + onOff(SETTINGS.contours) },
+  { id: 'sound', label: () => 'Ton: ' + onOff(SETTINGS.sound) },
+  { id: 'hud', label: () => 'Diagnose: ' + onOff(hud.mesh.visible) },
+  { id: 'scan', label: () => 'Raum neu scannen' },
+  { id: 'exit', label: () => 'AR beenden', wide: true },
+];
+// Knöpfe in zwei Spalten; Koordinaten im Canvas
+const BTN = { x0: 40, y0: 290, w: 462, h: 92, gapX: 20, gapY: 16 };
+PAUSE_BUTTONS.forEach((b, i) => {
+  const col = i % 2, row = Math.floor(i / 2);
+  b.rect = [BTN.x0 + col * (BTN.w + BTN.gapX), BTN.y0 + row * (BTN.h + BTN.gapY), b.wide ? BTN.w * 2 + BTN.gapX : BTN.w, BTN.h];
+});
+
+function roomStatus() {
+  const planes = planeCount < 0 ? 'keine Flächen' : `${planeCount} Flächen`;
+  const meshes = meshCount < 0 ? 'kein Mesh' : `${meshCount} Meshes`;
+  const room = globalMeshTris ? `Raum-Mesh ${globalMeshTris} Dreiecke` : 'kein Raum-Mesh';
+  let grown = 0;
+  for (const d of jungleDecos.values()) if (!d.rejected) grown++;
+  const warn = planeCount < 0 && meshCount < 0 ? 'Keine Raumdaten: Erlaubnis „Raumdaten“ in den Browser-Einstellungen prüfen'
+    : planeCount === 0 ? 'Raumscan ist leer: „Raum neu scannen“ oder Raum in den Quest-Einstellungen einrichten'
+    : !globalMeshTris && meshCount >= 0 ? 'Kein Raum-Mesh: „Raum neu scannen“ erstellt eins' : '';
+  return [`Raumscan: ${planes} · ${meshes} · ${room}`, `Jungle: ${CFG.jungle.enabled ? grown + ' Teile bewachsen' : 'aus'}`, warn];
+}
+
+function drawPause(now) {
+  const { canvas, W, H } = pause;
+  const g = canvas.getContext('2d');
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = 'rgba(12, 16, 28, 0.88)';
+  g.beginPath(); g.roundRect(4, 4, W - 8, H - 8, 36); g.fill();
+  g.strokeStyle = 'rgba(125, 255, 216, 0.5)'; g.lineWidth = 4; g.stroke();
+  g.fillStyle = '#ffffff';
+  g.textBaseline = 'middle';
+  g.font = 'bold 72px system-ui, sans-serif';
+  g.fillText('Pause', 44, 80);
+  g.font = '30px system-ui, sans-serif';
+  g.fillStyle = '#b9c7e0';
+  g.fillText(`${GAME_NAMES[game.mode]} · Punkte ${game.score}${game.mode === 'waves' ? ' · Welle ' + game.wave : ''}`, 300, 84);
+  g.font = '26px system-ui, sans-serif';
+  const [l1, l2, l3] = roomStatus();
+  g.fillText(l1, 44, 160);
+  g.fillText(l2, 44, 198);
+  g.fillStyle = '#ffd36e';
+  g.fillText(l3, 44, 236);
+  PAUSE_BUTTONS.forEach((b, i) => {
+    const [x, y, w, h] = b.rect;
+    const hover = i === pause.hover;
+    g.fillStyle = hover ? (b.main ? '#3ddc97' : '#4f8cff') : (b.main ? 'rgba(61, 220, 151, 0.35)' : 'rgba(255, 255, 255, 0.1)');
+    g.beginPath(); g.roundRect(x, y, w, h, 20); g.fill();
+    g.fillStyle = hover ? '#0b1020' : '#ffffff';
+    g.font = `${b.main ? 'bold ' : ''}40px system-ui, sans-serif`;
+    g.fillText(b.label(), x + 28, y + h / 2 + 2);
+  });
+  if (pause.note && now < pause.noteUntil) {
+    g.fillStyle = '#ffd36e';
+    g.font = '28px system-ui, sans-serif';
+    g.fillText(pause.note, 44, H - 40);
+  }
+  pause.texture.needsUpdate = true;
+  pause.lastDraw = now;
+}
+
+function setPaused(on) {
+  if (pause.active === on || !renderer.xr.isPresenting && on) return;
+  pause.active = on;
+  pause.panel.visible = on;
+  scorePanel.mesh.visible = !on;
+  if (on) messagePanel.mesh.visible = false;
+  pause.hover = -1;
+  for (const c of controllers) {
+    c.userData.pointer.visible = on;
+    if (on) c.userData.active = false; // gehaltene Trigger loslassen (Ansaugen, Laser)
+  }
+  if (on) {
+    // Menü vor dir, leicht unter Augenhöhe
+    camera.getWorldPosition(headPos);
+    camera.getWorldDirection(eTmp);
+    eTmp.y = 0;
+    if (eTmp.lengthSq() < 1e-4) eTmp.set(0, 0, -1);
+    eTmp.normalize();
+    pause.panel.position.copy(headPos).addScaledVector(eTmp, 0.85).setY(headPos.y - 0.12);
+    pause.panel.lookAt(headPos.x, headPos.y - 0.12, headPos.z);
+    drawPause(performance.now() / 1000);
+  }
+  sfx.suspend(on);
+}
+
+function pauseNote(text) { pause.note = text; pause.noteUntil = performance.now() / 1000 + 4; }
+
+function pauseAction(id) {
+  switch (id) {
+    case 'resume': setPaused(false); break;
+    case 'restart': setPaused(false); startGame(); break;
+    case 'mode': {
+      const next = GAME_MODES[(GAME_MODES.indexOf(game.mode) + 1) % GAME_MODES.length];
+      SETTINGS.mode = next; saveSettings();
+      setGameMode(next);
+      break;
+    }
+    case 'wall': setPaused(false); respawnInFront(true); break;
+    case 'jungle':
+      SETTINGS.jungle = CFG.jungle.enabled = !CFG.jungle.enabled; saveSettings();
+      if (!CFG.jungle.enabled) clearJungle();
+      applyAllRoomVisibility();
+      break;
+    case 'occlusion': SETTINGS.occlusion = !SETTINGS.occlusion; saveSettings(); applyAllRoomVisibility(); break;
+    case 'contours':
+      SETTINGS.contours = !SETTINGS.contours; saveSettings(); applyAllRoomVisibility();
+      if (SETTINGS.contours && meshCount < 0) pauseNote('Keine Mesh-Daten: Konturen gibt es nur mit Raum-Mesh (Quest 3).');
+      break;
+    case 'sound': SETTINGS.sound = !SETTINGS.sound; saveSettings(); sfx.applyVolume(); break;
+    case 'hud':
+      hud.mesh.visible = !hud.mesh.visible;
+      marker.visible = hud.mesh.visible;
+      wallGroup.visible = hud.mesh.visible;
+      break;
+    case 'scan': {
+      const session = renderer.xr.getSession();
+      if (!session?.initiateRoomCapture) { pauseNote('Raum-Scan aus dem Spiel heraus wird hier nicht unterstützt.'); break; }
+      if (pause.scanUsed) { pauseNote('Nur einmal pro Sitzung möglich – AR beenden und neu starten.'); break; }
+      pause.scanUsed = true;
+      session.initiateRoomCapture().catch(() => pauseNote('Raum-Scan konnte nicht gestartet werden.'));
+      break;
+    }
+    case 'exit': setPaused(false); renderer.xr.getSession()?.end(); break;
+  }
+}
+
+// Zeigestrahl vom Controller auf das Menü
+const pauseRay = new THREE.Raycaster();
+const pauseMat = new THREE.Matrix4();
+function pointerHit(controller) {
+  pauseMat.identity().extractRotation(controller.matrixWorld);
+  pauseRay.ray.origin.setFromMatrixPosition(controller.matrixWorld);
+  pauseRay.ray.direction.set(0, 0, -1).applyMatrix4(pauseMat);
+  const hit = pauseRay.intersectObject(pause.panel, false)[0];
+  if (!hit) return { index: -1, distance: 3 };
+  const x = hit.uv.x * pause.W, y = (1 - hit.uv.y) * pause.H;
+  const index = PAUSE_BUTTONS.findIndex(b => { const [bx, by, bw, bh] = b.rect; return x >= bx && x <= bx + bw && y >= by && y <= by + bh; });
+  return { index, distance: hit.distance };
+}
+
+function updatePauseMenu() {
+  const now = performance.now() / 1000;
+  let hover = -1;
+  for (const c of controllers) {
+    if (!c.userData.inputSource) { c.userData.pointer.visible = false; continue; }
+    c.userData.pointer.visible = true;
+    const { index, distance } = pointerHit(c);
+    c.userData.pointer.scale.z = distance;
+    if (index >= 0) {
+      hover = index;
+      if (c.userData.hover !== index) haptic(c, 0.2, 15);
+    }
+    c.userData.hover = index;
+  }
+  if (hover !== pause.hover || now - pause.lastDraw > 0.5) { pause.hover = hover; drawPause(now); }
+}
+
+function pauseClick(controller) {
+  const { index } = pointerHit(controller);
+  if (index < 0) return;
+  haptic(controller, 0.6, 40);
+  pauseAction(PAUSE_BUTTONS[index].id);
+  if (pause.active) drawPause(performance.now() / 1000);
+}
+
+// B/Y: Pause an/aus (beide Controller)
+function pollPauseButtons() {
+  for (const c of controllers) {
+    const ud = c.userData;
+    const b = ud.inputSource?.gamepad?.buttons?.[5]?.pressed ?? false;
+    if (b && !ud.prevB) { setPaused(!pause.active); haptic(c, 0.5, 50); }
+    ud.prevB = b;
+  }
+}
+
 // ================= Start & Spielschleife =================
-// 'plane-detection' liefert die Flächen aus dem Raumscan (die Quest fragt einmal nach der Erlaubnis für Raumdaten)
-document.body.appendChild(ARButton.createButton(renderer, { optionalFeatures: ['local-floor', 'plane-detection', 'hit-test'] }));
+// 'plane-detection' liefert die Flächen aus dem Raumscan, 'mesh-detection' das genaue Dreiecksnetz
+// (die Quest fragt einmal nach der Erlaubnis für Raumdaten)
+document.body.appendChild(ARButton.createButton(renderer, { optionalFeatures: ['local-floor', 'plane-detection', 'mesh-detection', 'hit-test'] }));
 
 if (SETTINGS.blocks) spawnWall(camera.position, new THREE.Vector3(0, 0, -1)); // Vorschau am Desktop
 if (urlParams.has('jungledemo') && CFG.jungle.enabled) jungleDemo();
@@ -3814,8 +4330,14 @@ function bindMenu() {
     SETTINGS.jungle = jungle.checked;
     CFG.jungle.enabled = jungle.checked;
     if (!jungle.checked) clearJungle();
+    applyAllRoomVisibility();
     saveSettings();
   });
+  for (const [id, key] of [['#optOcclusion', 'occlusion'], ['#optContours', 'contours']]) {
+    const box = $(id);
+    box.checked = SETTINGS[key];
+    box.addEventListener('change', () => { SETTINGS[key] = box.checked; applyAllRoomVisibility(); saveSettings(); });
+  }
   const sound = $('#optSound'), volume = $('#optVolume');
   sound.checked = SETTINGS.sound;
   volume.value = SETTINGS.volume;
@@ -3846,8 +4368,11 @@ renderer.xr.addEventListener('sessionstart', () => {
   planeFloorY = null;
   clearWalls();
   clearJungle();
+  clearRoomMeshes();
   floorPlaneSeen = false;
   planeCount = -1;
+  pausedTime = 0;
+  pause.scanUsed = false;
   setFloor(0);
   waitingForSpawn = true;
   sessionStart = performance.now() / 1000;
@@ -3857,7 +4382,11 @@ renderer.xr.addEventListener('sessionstart', () => {
   try {
     renderer.xr.getReferenceSpace()?.addEventListener('reset', () => { referenceResets++; });
   } catch (e) { /* nicht verfügbar */ }
+  // Quest-Taste gedrückt (Systemmenü offen): automatisch pausieren
+  const session = renderer.xr.getSession();
+  session.addEventListener('visibilitychange', () => { if (session.visibilityState !== 'visible') setPaused(true); });
 });
+renderer.xr.addEventListener('sessionend', () => { setPaused(false); });
 
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
@@ -3867,14 +4396,27 @@ window.addEventListener('resize', () => {
 
 const clock = new THREE.Clock();
 renderer.setAnimationLoop((time, frame) => {
-  const dt = Math.min(clock.getDelta(), 1 / 30);
-  const now = time / 1000;
+  const rawDt = clock.getDelta();
+  const dt = Math.min(rawDt, 1 / 30);
+  const realNow = time / 1000;
+  pollPauseButtons();
+  if (pause.active) pausedTime += rawDt;
+  const now = realNow - pausedTime; // Spielzeit: steht in der Pause still
   nowSec = now;
 
   detectFloor(frame);
   measureFloorByHitTest(frame);
   updateWalls(frame);
-  updateJungle(frame, now);
+  updateJungle(frame, realNow);
+  updateRoomMeshes(frame, realNow);
+
+  if (pause.active) {
+    updatePauseMenu();
+    updateHud(realNow);
+    sfx.update();
+    renderer.render(scene, camera);
+    return;
+  }
 
   // Mauer erst aufbauen, wenn der Boden gemessen wurde (spätestens nach 3 Sekunden)
   if (waitingForSpawn) {
@@ -3922,7 +4464,7 @@ renderer.setAnimationLoop((time, frame) => {
   }
   updateSparks(dt);
 
-  updateHud(now);
+  updateHud(realNow);
   sfx.update();
   renderer.render(scene, camera);
 });
