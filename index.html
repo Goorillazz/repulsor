@@ -6,7 +6,17 @@
 <title>Repulsor – WebXR-Prototyp</title>
 <style>
   body { margin: 0; background: #111; color: #eee; font-family: system-ui, sans-serif; overflow: hidden; }
-  #info { position: absolute; top: 0; left: 0; right: 0; padding: 16px; text-align: center; line-height: 1.5; z-index: 1; }
+  #info { position: absolute; top: 0; left: 0; right: 0; bottom: 0; overflow-y: auto; padding: 16px 16px 110px; text-align: center; line-height: 1.5; z-index: 1; box-sizing: border-box; }
+  #menu { max-width: 620px; margin: 18px auto 0; padding: 14px 18px; background: rgb(30, 34, 44); border-radius: 14px; text-align: left; }
+  #menu h2 { font-size: 18px; margin: 0 0 8px; text-align: center; }
+  #menu .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 8px 0; border-top: 1px solid rgba(255,255,255,0.08); }
+  #menu .lbl { width: 100%; font-size: 13px; opacity: .65; text-transform: uppercase; letter-spacing: .05em; }
+  #menu label { display: inline-flex; align-items: center; gap: 8px; font-size: 16px; padding: 6px 10px; background: rgba(255,255,255,0.06); border-radius: 8px; cursor: pointer; }
+  #menu label.off { opacity: .4; }
+  #menu input[type=checkbox], #menu input[type=radio] { width: 20px; height: 20px; margin: 0; }
+  #menu input[type=range] { width: 160px; }
+  #menu small { opacity: .6; }
+  #menu button { font-size: 15px; padding: 6px 12px; border-radius: 8px; border: 0; background: #4f8cff; color: #fff; }
   #info h1 { font-size: 20px; margin: 0 0 6px; }
   #info p { margin: 2px 0; font-size: 14px; opacity: .85; }
 </style>
@@ -31,7 +41,30 @@
   <p>Stick hineindrücken: Waffe wechseln (Druckwelle → Ansaugen → Laser → Pistole → Schwert)</p>
   <p>B oder Y 1 Sekunde halten: Spielmodus wechseln (Sandkasten → Endlos → Wellen)</p>
   <p>Sandkasten: A oder X mit erhobener Hand ruft einen Gegner</p>
-  <p>Jungle-Look: Möbel und Wände aus dem Raumscan wachsen zu (aus: <code>?jungle=0</code>, Vorschau am PC: <code>?jungledemo</code>)</p>
+  <p>Jungle-Look: Möbel und Wände aus dem Raumscan wachsen zu (Vorschau am PC: <code>?jungledemo</code>)</p>
+  <div id="menu">
+    <h2>Einstellungen</h2>
+    <div class="row"><span class="lbl">Spielmodus</span>
+      <label><input type="radio" name="mode" value="sandbox"> Sandkasten</label>
+      <label><input type="radio" name="mode" value="endless"> Endlos</label>
+      <label><input type="radio" name="mode" value="waves"> Wellen</label>
+    </div>
+    <div class="row"><span class="lbl">Gegner</span>
+      <label><input type="checkbox" data-enemy="slime"> Hüpf-Bot</label>
+      <label><input type="checkbox" data-enemy="golem"> Lauf-Roboter</label>
+      <label><input type="checkbox" data-enemy="drone"> Laser-Drohne</label>
+      <label id="ufoLabel"><input type="checkbox" data-enemy="ufo"> Wand-Ufo <small>(klaut Klötze – nur mit Mauer)</small></label>
+    </div>
+    <div class="row"><span class="lbl">Spielfeld</span>
+      <label><input type="checkbox" id="optBlocks"> Klötze-Mauer</label>
+      <label><input type="checkbox" id="optJungle"> Jungle-Look</label>
+    </div>
+    <div class="row"><span class="lbl">Ton</span>
+      <label><input type="checkbox" id="optSound"> Geräusche</label>
+      <label>Lautstärke <input type="range" id="optVolume" min="0" max="1" step="0.05"></label>
+      <button id="soundTest" type="button">Probehören</button>
+    </div>
+  </div>
 </div>
 
 <script type="module">
@@ -105,19 +138,23 @@ const CFG = {
     minPieceVolume: 2e-4, // kleinere Bruchstücke zerfallen zu Funken (m³)
     immune: 0.2,          // frische Bruchstücke sind so lange unverwundbar (sonst zerlegt ein Hieb alles auf einmal)
   },
-  // Laser-Drohne: lädt auf (Warnfächer), dann fegt ein Laserstrahl in einem Bogen durch den Raum
-  droneLaser: {
+  // Laser der Gegner: erst Warnfächer, dann fegt ein Strahl in einem Bogen durch den Raum.
+  // Drohne: waagrechter Fächer (ducken), Hüpf-Bot und Lauf-Roboter: senkrechter Fächer (zur Seite gehen)
+  enemyLaser: {
     charge: 1.3,      // Vorwarnzeit, in der der rote Fächer zeigt, wo der Strahl gleich durchgeht (Sekunden)
     sweep: 1.0,       // so lange dauert ein Durchgang (Sekunden)
     arc: 110,         // Breite des Bogens (Grad)
     tilt: 22,         // so schräg kann der Fächer stehen (Grad) – dann tritt man zur tieferen Seite weg
     chestChance: 0.3, // Anteil der Durchgänge auf Brusthöhe (Ducken reicht kaum – Schild benutzen!)
-    cooldown: 4.5,    // Pause zwischen zwei Durchgängen (Sekunden, etwas Zufall kommt dazu)
+    cooldown: 4.5,    // Pause zwischen zwei Durchgängen der Drohne (Sekunden, etwas Zufall kommt dazu)
     range: 9,         // Reichweite (Meter); echte Wände stoppen den Strahl
+    groundArc: 100,   // Bogen der Bodengegner (Grad), von unten nach oben (oder umgekehrt)
+    groundTilt: 12,   // so schräg kann deren senkrechter Fächer stehen (Grad)
+    groundCooldown: 5.5, // Pause zwischen zwei Durchgängen der Bodengegner (Sekunden)
   },
   // Schutzschild: Grip gedrückt halten (nicht in der Schwert-Hand)
   shield: {
-    radius: 0.3,      // Größe (Meter)
+    radius: 0.35,     // Größe (Meter)
     distance: 0.14,   // Abstand vor der Hand (Meter)
     drain: 0.1,       // Energieverbrauch pro Sekunde, solange es an ist (1 = voll)
     hitCost: 0.25,    // Energie pro abgewehrtem Laser-Durchgang
@@ -144,7 +181,24 @@ const CFG = {
   },
 };
 const urlParams = new URLSearchParams(location.search);
-if (urlParams.get('jungle') === '0') CFG.jungle.enabled = false;
+
+// ================= Einstellungen aus dem Menü (im Browser gespeichert) =================
+const SETTINGS = {
+  mode: 'sandbox',
+  enemies: { slime: true, golem: true, drone: true, ufo: true },
+  blocks: true,   // Klötze-Mauer aufbauen
+  jungle: true,
+  sound: true,
+  volume: 0.7,
+};
+try {
+  const saved = JSON.parse(localStorage.getItem('repulsor-settings') || '{}');
+  Object.assign(SETTINGS, saved, { enemies: { ...SETTINGS.enemies, ...(saved.enemies || {}) } });
+} catch (e) { /* ungültig: Standardwerte */ }
+function saveSettings() {
+  try { localStorage.setItem('repulsor-settings', JSON.stringify(SETTINGS)); } catch (e) { /* egal */ }
+}
+CFG.jungle.enabled = SETTINGS.jungle && urlParams.get('jungle') !== '0';
 const COLORS = [0x4f8cff, 0xff6b6b, 0xffc145, 0x3ddc97, 0xb388ff, 0xff8fd8];
 const PUSH_COLOR = 0x66ccff;
 const PULL_COLOR = 0xffa040;
@@ -1352,13 +1406,279 @@ function spawnWall(headPos, forward) {
   marker.position.set(origin.x, floorY, origin.z); // Diagnose-Markierung an den Startpunkt der Mauer
 }
 
-function respawnInFront() {
+// force = true: Mauer auch dann aufbauen, wenn sie im Menü abgeschaltet ist (A/X lange halten)
+function respawnInFront(force = false) {
   const pos = new THREE.Vector3();
   const dir = new THREE.Vector3();
   camera.getWorldPosition(pos);
   camera.getWorldDirection(dir);
+  if (!SETTINGS.blocks && !force) {
+    clearObjects();
+    sun.position.set(pos.x + 1.5, floorY + 4, pos.z + 1.5); // Sonne trotzdem über dich (für die Schatten)
+    sun.target.position.set(pos.x, floorY, pos.z);
+    return;
+  }
   spawnWall(pos, dir);
 }
+
+// ================= Geräusche =================
+// Alles wird im Programm erzeugt (Web Audio, keine Dateien). Geräusche von Gegnern kommen räumlich aus
+// ihrer Richtung (HRTF) – so hörst du, wo hinter dir gerade eine Drohne auflädt, und kannst dich umdrehen.
+const sfx = (() => {
+  let ctx = null, master = null, noise = null;
+  const movers = []; // Geräusche, die einem Objekt folgen: { panner, obj, until }
+  const lPos = new THREE.Vector3(), lFwd = new THREE.Vector3(), lUp = new THREE.Vector3(), lQuat = new THREE.Quaternion();
+  const oPos = new THREE.Vector3();
+
+  function ensure() {
+    if (ctx) return true;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.connect(ctx.destination);
+    applyVolume();
+    noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+    const d = noise.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    return true;
+  }
+  function applyVolume() { if (master) master.gain.value = SETTINGS.sound ? SETTINGS.volume : 0; }
+  const ready = () => ctx && ctx.state === 'running' && SETTINGS.sound;
+
+  function place(p, v) {
+    if (p.positionX) { p.positionX.value = v.x; p.positionY.value = v.y; p.positionZ.value = v.z; }
+    else p.setPosition(v.x, v.y, v.z);
+  }
+  // Eine "Stimme": eigener Lautstärkeregler (zum Abbrechen), räumlich an einem Punkt oder Objekt
+  function voice(where, dur) {
+    const bus = ctx.createGain();
+    let mover = null;
+    if (where) {
+      const p = ctx.createPanner();
+      p.panningModel = 'HRTF';
+      p.distanceModel = 'inverse';
+      p.refDistance = 0.8;
+      p.rolloffFactor = 1.1;
+      bus.connect(p).connect(master);
+      place(p, where.isObject3D ? where.getWorldPosition(oPos) : where);
+      if (where.isObject3D) { mover = { panner: p, obj: where, until: ctx.currentTime + dur + 0.3 }; movers.push(mover); }
+    } else {
+      bus.connect(master);
+    }
+    return {
+      out: bus, t: ctx.currentTime,
+      stop() {
+        const t = ctx.currentTime;
+        bus.gain.cancelScheduledValues(t);
+        bus.gain.setValueAtTime(bus.gain.value, t);
+        bus.gain.linearRampToValueAtTime(0, t + 0.06);
+        if (mover) mover.until = t + 0.1;
+      },
+    };
+  }
+  // Hüllkurve: schneller Anstieg, Halten, Abklingen
+  function env(g, t, attack, peak, dur, hold = 0) {
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + attack);
+    if (hold > 0) g.gain.setValueAtTime(peak, t + hold);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  }
+  function tone(out, type, f0, f1, t, dur, peak, attack = 0.005, hold = 0) {
+    const o = ctx.createOscillator();
+    o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = ctx.createGain();
+    env(g, t, attack, peak, dur, hold);
+    o.connect(g).connect(out);
+    o.start(t);
+    o.stop(t + dur + 0.05);
+    return o;
+  }
+  function hiss(out, type, f0, f1, q, t, dur, peak, attack = 0.005, hold = 0) {
+    const src = ctx.createBufferSource();
+    src.buffer = noise;
+    src.loop = true;
+    const f = ctx.createBiquadFilter();
+    f.type = type;
+    f.Q.value = q;
+    f.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = ctx.createGain();
+    env(g, t, attack, peak, dur, hold);
+    src.connect(f).connect(g).connect(out);
+    src.start(t, Math.random() * 1.5);
+    src.stop(t + dur + 0.05);
+  }
+  const NONE = { stop() {} };
+
+  return {
+    resume() { if (ensure() && ctx.state !== 'running') ctx.resume(); },
+    state: () => ctx?.state ?? 'none',
+    applyVolume,
+    // Hörer = dein Kopf; Geräusche an Objekten wandern mit
+    update() {
+      if (!ctx) return;
+      camera.getWorldPosition(lPos);
+      camera.getWorldQuaternion(lQuat);
+      lFwd.set(0, 0, -1).applyQuaternion(lQuat);
+      lUp.set(0, 1, 0).applyQuaternion(lQuat);
+      const L = ctx.listener;
+      if (L.positionX) {
+        L.positionX.value = lPos.x; L.positionY.value = lPos.y; L.positionZ.value = lPos.z;
+        L.forwardX.value = lFwd.x; L.forwardY.value = lFwd.y; L.forwardZ.value = lFwd.z;
+        L.upX.value = lUp.x; L.upY.value = lUp.y; L.upZ.value = lUp.z;
+      } else {
+        L.setPosition(lPos.x, lPos.y, lPos.z);
+        L.setOrientation(lFwd.x, lFwd.y, lFwd.z, lUp.x, lUp.y, lUp.z);
+      }
+      const now = ctx.currentTime;
+      for (let i = movers.length - 1; i >= 0; i--) {
+        const m = movers[i];
+        if (now > m.until) { movers.splice(i, 1); continue; }
+        place(m.panner, m.obj.getWorldPosition(oPos));
+      }
+    },
+    // Gegner lädt den Laser: zwei Warn-Pieptöne, dann ein ansteigendes, immer schneller flatterndes Heulen
+    charge(obj, dur) {
+      if (!ready()) return NONE;
+      const v = voice(obj, dur), t = v.t;
+      tone(v.out, 'square', 1320, 1320, t, 0.07, 0.12);
+      tone(v.out, 'square', 1320, 1320, t + 0.13, 0.07, 0.12);
+      const o = ctx.createOscillator();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(160, t);
+      o.frequency.exponentialRampToValueAtTime(1100, t + dur);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2600;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.2, t + dur * 0.9);
+      g.gain.linearRampToValueAtTime(0.0001, t + dur);
+      const trem = ctx.createGain();
+      trem.gain.value = 0.6;
+      const lfo = ctx.createOscillator();
+      lfo.frequency.setValueAtTime(6, t);
+      lfo.frequency.exponentialRampToValueAtTime(30, t + dur);
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.value = 0.4;
+      lfo.connect(lfoGain).connect(trem.gain);
+      o.connect(lp).connect(g).connect(trem).connect(v.out);
+      o.start(t); lfo.start(t);
+      o.stop(t + dur + 0.05); lfo.stop(t + dur + 0.05);
+      return v;
+    },
+    // Laserstrahl: brummendes Sirren
+    beam(obj, dur) {
+      if (!ready()) return NONE;
+      const v = voice(obj, dur), t = v.t;
+      tone(v.out, 'sawtooth', 92, 92, t, dur, 0.16, 0.02, dur - 0.08);
+      tone(v.out, 'sawtooth', 95, 95, t, dur, 0.16, 0.02, dur - 0.08);
+      hiss(v.out, 'bandpass', 2600, 2600, 0.9, t, dur, 0.18, 0.02, dur - 0.08);
+      const hi = tone(v.out, 'sine', 1900, 1900, t, dur, 0.05, 0.02, dur - 0.08);
+      const vib = ctx.createOscillator();
+      vib.frequency.value = 13;
+      const vg = ctx.createGain();
+      vg.gain.value = 70;
+      vib.connect(vg).connect(hi.frequency);
+      vib.start(t); vib.stop(t + dur + 0.05);
+      return v;
+    },
+    shieldOn(obj) {
+      if (!ready()) return;
+      const v = voice(obj, 0.3);
+      tone(v.out, 'sine', 220, 660, v.t, 0.2, 0.15);
+      tone(v.out, 'triangle', 440, 1320, v.t, 0.16, 0.05);
+    },
+    shieldOff(obj) {
+      if (!ready()) return;
+      const v = voice(obj, 0.3);
+      tone(v.out, 'sine', 620, 200, v.t, 0.22, 0.12);
+    },
+    shieldHit(pos) {
+      if (!ready()) return;
+      const v = voice(pos, 0.15);
+      hiss(v.out, 'highpass', 2500, 2500, 0.7, v.t, 0.1, 0.25);
+      tone(v.out, 'square', 2300, 1400, v.t, 0.06, 0.05);
+    },
+    hurt() {
+      if (!ready()) return;
+      const v = voice(null, 0.4);
+      tone(v.out, 'square', 190, 45, v.t, 0.35, 0.3);
+      hiss(v.out, 'lowpass', 1000, 200, 0.7, v.t, 0.3, 0.3);
+    },
+    push(obj) {
+      if (!ready()) return;
+      const v = voice(obj, 0.5);
+      hiss(v.out, 'bandpass', 1800, 250, 1.2, v.t, 0.42, 0.55, 0.01);
+      tone(v.out, 'sine', 170, 55, v.t, 0.28, 0.3);
+    },
+    pull(obj) {
+      if (!ready()) return;
+      const v = voice(obj, 0.4);
+      hiss(v.out, 'bandpass', 300, 1400, 1.5, v.t, 0.35, 0.3, 0.15);
+    },
+    pistol(obj) {
+      if (!ready()) return;
+      const v = voice(obj, 0.15);
+      tone(v.out, 'square', 1700, 320, v.t, 0.09, 0.11);
+      hiss(v.out, 'highpass', 4000, 4000, 0.7, v.t, 0.05, 0.1);
+    },
+    swing(obj) {
+      if (!ready()) return;
+      const v = voice(obj, 0.25);
+      hiss(v.out, 'bandpass', 700, 1800, 1.6, v.t, 0.2, 0.3, 0.03);
+    },
+    // Dauerton des eigenen Lasers, solange der Trigger gehalten wird
+    hum(obj) {
+      if (!ready()) return NONE;
+      const v = voice(obj, 3600);
+      const t = v.t;
+      const parts = [];
+      for (const [type, f, peak] of [['sawtooth', 120, 0.05], ['sine', 1500, 0.03], ['sine', 1520, 0.03]]) {
+        const o = ctx.createOscillator();
+        o.type = type;
+        o.frequency.value = f;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(peak, t + 0.05);
+        o.connect(g).connect(v.out);
+        o.start(t);
+        parts.push(o);
+      }
+      const stop = v.stop;
+      v.stop = () => { stop(); for (const o of parts) o.stop(ctx.currentTime + 0.1); };
+      return v;
+    },
+    enemyHit(pos) {
+      if (!ready()) return;
+      const v = voice(pos, 0.1);
+      tone(v.out, 'triangle', 1000, 620, v.t, 0.07, 0.15);
+    },
+    explode(pos) {
+      if (!ready()) return;
+      const v = voice(pos, 0.8);
+      hiss(v.out, 'lowpass', 2200, 110, 0.5, v.t, 0.7, 0.6, 0.003);
+      tone(v.out, 'sine', 150, 38, v.t, 0.45, 0.45);
+      tone(v.out, 'square', 900, 200, v.t, 0.12, 0.06);
+    },
+    spawn(pos) {
+      if (!ready()) return;
+      const v = voice(pos, 0.5);
+      tone(v.out, 'sine', 180, 900, v.t, 0.45, 0.15, 0.05);
+      tone(v.out, 'triangle', 360, 1800, v.t, 0.45, 0.05, 0.05);
+    },
+    // kleine Melodien für Spielereignisse
+    jingle(kind) {
+      if (!ready()) return;
+      const v = voice(null, 2);
+      const notes = kind === 'over' ? [523, 440, 349, 262] : kind === 'clear' ? [523, 659, 784, 1047] : [392, 523];
+      notes.forEach((f, i) => tone(v.out, 'triangle', f, f, v.t + i * 0.13, 0.22, 0.18, 0.01));
+    },
+  };
+})();
 
 // ================= Hilfsfunktionen =================
 const handPos = new THREE.Vector3();
@@ -1494,7 +1814,7 @@ function updateStick(controller, dt, now) {
   }
   if (buttonA && !ud.aDone && now - ud.aDown > 0.8) { // lang gehalten: neue Mauer
     ud.aDone = true;
-    respawnInFront();
+    respawnInFront(true);
     haptic(controller, 0.8, 120);
     ud.showUntil = now + S.labelSeconds;
     ud.labelOverride = 'Neue Mauer';
@@ -1502,8 +1822,9 @@ function updateStick(controller, dt, now) {
   }
   if (!buttonA && ud.prevA && !ud.aDone) { // kurz gedrückt
     if (game.mode === 'sandbox') {
-      const type = ENEMY_TYPES[game.sandboxType];
-      game.sandboxType = (game.sandboxType + 1) % ENEMY_TYPES.length;
+      const types = enabledEnemyTypes();
+      const type = types[game.sandboxType % types.length];
+      game.sandboxType = (game.sandboxType + 1) % types.length;
       spawnEnemy(type);
       haptic(controller, 0.5, 60);
       ud.showUntil = now + S.labelSeconds;
@@ -1555,6 +1876,7 @@ const waveGeo = new THREE.RingGeometry(0.85, 1.0, 64);
 function fireShockwave(controller) {
   const ud = controller.userData;
   readHand(controller);
+  sfx.push(controller);
   const ring = new THREE.Mesh(waveGeo, additiveMaterial(PUSH_COLOR, 0.8));
   scene.add(ring);
   waves.push({
@@ -1805,8 +2127,10 @@ function updateLaser(controller, dt, time) {
   readHand(controller);
   if (!ud.active) {
     ud.laserPrevDir = null;
+    if (ud.hum) { ud.hum.stop(); ud.hum = null; }
     return;
   }
+  if (!ud.hum) ud.hum = sfx.hum(controller);
 
   const origin = handPos.clone().addScaledVector(handDir, 0.036);
   const envDist = environmentDistance(origin, handDir, CFG.laser.range);
@@ -1864,6 +2188,7 @@ function firePistol(controller) {
   scene.add(mesh);
   bullets.push({ pos, dir: handDir.clone(), travelled: 0, mesh });
   ud.weapons.pistol.recoil = 1;
+  sfx.pistol(controller);
   emitSparks(pos, PISTOL_COLOR, 4, 1, handDir);
   haptic(controller, 0.8, 50);
 }
@@ -1947,6 +2272,7 @@ function updateSword(controller, dt, time) {
   // Klinge leuchtet bei schnellem Schwung stärker
   const tipSpeed = tipVel.length();
   S.edge.material.opacity = 0.12 + Math.min(0.5, tipSpeed / CFG.sword.minSpeed * 0.15);
+  if (tipSpeed > CFG.sword.minSpeed * 1.5 && nowSec - (S.lastSwing ?? 0) > 0.35) { S.lastSwing = nowSec; sfx.swing(controller); }
 
   let contact = 0;
   for (const o of [...objects]) {
@@ -2017,7 +2343,7 @@ function updateSword(controller, dt, time) {
 // ================= Gegner =================
 // Alle Gegner sind niedlich: Kulleraugen, Lächeln, Pastellfarben. Jeder kann von jeder Waffe getroffen werden.
 const ENEMY_TYPES = ['slime', 'drone', 'golem', 'ufo'];
-const ENEMY_NAMES = { slime: 'Glibber-Würfel', drone: 'Laser-Drohne', golem: 'Klötzchen-Golem', ufo: 'Wand-Ufo' };
+const ENEMY_NAMES = { slime: 'Hüpf-Bot', drone: 'Laser-Drohne', golem: 'Lauf-Roboter', ufo: 'Wand-Ufo' };
 const enemies = [];
 const portals = [];
 const playerPos = new THREE.Vector3();
@@ -2057,6 +2383,21 @@ function makeFace(eyeSize, spacing, smileSize) {
   return g;
 }
 
+// Roboter-Bauteile im Stil der Drohne: Antenne mit leuchtender Spitze, dunkles Metall
+const antennaGeo = new THREE.CylinderGeometry(0.004, 0.004, 1, 6);
+antennaGeo.translate(0, 0.5, 0);
+const robotDarkMat = shared(new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.4, metalness: 0.5 }));
+function makeAntenna(height, tipRadius, color) {
+  const g = new THREE.Group();
+  const stick = new THREE.Mesh(antennaGeo, robotDarkMat);
+  stick.scale.y = height;
+  const tip = new THREE.Mesh(unitSphere, additiveMaterial(color, 0.95));
+  tip.scale.setScalar(tipRadius);
+  tip.position.y = height;
+  g.add(stick, tip);
+  return g;
+}
+
 function confetti(pos) {
   for (const c of COLORS) emitSparks(pos, c, 6, 2.5);
 }
@@ -2081,6 +2422,10 @@ class Enemy {
     this.radius = 0.2;
     this.color = 0xffffff;
     this.vel = new THREE.Vector3(); // Rückstoß durch Treffer (klingt ab)
+    this.laser = null;              // laufender Laser-Angriff
+    this.shootAt = nowSec + 3 + Math.random() * 2;
+    this.laserCooldown = CFG.enemyLaser.groundCooldown;
+    this.screens = [];              // Bildschirm-Gesichter (werden beim Laden rot)
     this.group = new THREE.Group();
     this.hitMeshes = [];
     this.flashMats = [];
@@ -2103,10 +2448,46 @@ class Enemy {
     this.flash = Math.max(0, this.flash - dt * 6);
     for (const { mat, base } of this.flashMats) mat.emissive.copy(base).lerp(WHITE, this.flash * 0.8);
   }
+  // Laser-Angriff: 'horizontal' (Drohne) oder 'vertical' (Bodengegner). Mündung = Punkt local im Objekt parent.
+  // Liefert true, solange geladen oder geschossen wird (dann bleibt der Gegner stehen).
+  updateLaserAttack(kind, parent, local, allowStart) {
+    const L = CFG.enemyLaser;
+    if (!this.laser) {
+      if (!allowStart || nowSec < this.shootAt || game.state === 'over') return false;
+      this.laser = startSweep(this, kind, parent, local);
+      this.setScreens(angryFaceMat);
+    }
+    const s = this.laser;
+    parent.updateWorldMatrix(true, false);
+    s.origin.copy(local).applyMatrix4(parent.matrixWorld);
+    const t = nowSec - s.start;
+    const sp = Math.sqrt(game.speed);
+    const chargeTime = L.charge / sp, sweepTime = L.sweep / sp;
+    if (t < chargeTime) {
+      if (!s.sounds.charge) s.sounds.charge = sfx.charge(s.muzzle, chargeTime);
+      updateSweepCharge(s, t / chargeTime);
+    } else if (t < chargeTime + sweepTime) {
+      if (!s.firing) { s.firing = true; s.sounds.beam = sfx.beam(s.muzzle, sweepTime); }
+      updateSweepBeam(this, s, s.from + (s.to - s.from) * ((t - chargeTime) / sweepTime));
+    } else {
+      this.stopLaser();
+      this.shootAt = nowSec + (this.laserCooldown + Math.random() * 1.5) / game.speed;
+      return false;
+    }
+    return true;
+  }
+  stopLaser() {
+    if (!this.laser) return;
+    endSweep(this.laser);
+    this.laser = null;
+    this.setScreens(droneFaceMat);
+  }
+  setScreens(mat) { for (const m of this.screens) m.material = mat; }
   onRemove() {}
   remove() {
     if (this.dead) return;
     this.dead = true;
+    this.stopLaser();
     this.onRemove();
     const i = enemies.indexOf(this);
     if (i >= 0) enemies.splice(i, 1);
@@ -2138,34 +2519,64 @@ function damageEnemy(e, amount, point, dir, cutNormal) {
   if (e.dead || nowSec < e.immuneUntil) return;
   e.hp -= amount;
   e.flash = 1;
-  if (e.hp <= 0) e.kill(point, dir, cutNormal, true);
+  const c = e.center(new THREE.Vector3());
+  if (e.hp <= 0) {
+    sfx.explode(c);
+    e.kill(point, dir, cutNormal, true);
+  } else if (nowSec - (e.lastHitSound ?? 0) > 0.08) {
+    e.lastHitSound = nowSec;
+    sfx.enemyHit(c);
+  }
 }
 
-// ---- Glibber-Würfel: hüpfen auf dich zu und teilen sich bei Treffern ----
+// ---- Hüpf-Bot: hüpft auf dich zu, schießt aus der Ferne einen senkrechten Laserfächer, teilt sich bei Treffern ----
 const SLIME_SIZES = [0.32, 0.22, 0.15];
 const SLIME_HP = [1, 0.6, 0.35];
 const SLIME_COLORS = [0x7ee081, 0xff9ad5, 0x8fd3ff, 0xffd36e, 0xc5a3ff];
 const slimeGeo = new RoundedBoxGeometry(1, 1, 1, 3, 0.25);
+const golemGeo = new THREE.BoxGeometry(1, 1, 1);
+const robotCannonGeo = new THREE.CylinderGeometry(0.024, 0.028, 0.12, 12);
+robotCannonGeo.rotateX(Math.PI / 2);
+const robotCannonRingGeo = new THREE.TorusGeometry(0.024, 0.005, 6, 16);
 
 class Slime extends Enemy {
   constructor(pos, gen = 0, color) {
     super('slime', SLIME_HP[gen]);
     this.gen = gen;
     this.size = SLIME_SIZES[gen];
-    this.color = color ?? SLIME_COLORS[Math.floor(Math.random() * SLIME_COLORS.length)];
+    const size = this.size;
+    this.color = color ?? SLIME_COLORS[Math.floor(Math.random() * SLIME_COLORS.length)]; // Akzentfarbe
     this.points = [50, 75, 100][gen];
-    this.radius = this.size * 0.6;
-    const mat = this.flashMat(new THREE.MeshStandardMaterial({
-      color: this.color, roughness: 0.15, transparent: true, opacity: 0.85,
-      emissive: new THREE.Color(this.color).multiplyScalar(0.18),
-    }));
-    this.jellyGroup = new THREE.Group();
-    const jelly = this.addHit(new THREE.Mesh(slimeGeo, mat));
-    jelly.scale.setScalar(this.size);
-    jelly.castShadow = true;
-    const face = makeFace(this.size * 0.11, this.size * 0.2, this.size * 0.08);
-    face.position.set(0, this.size * 0.1, this.size * 0.5);
-    this.jellyGroup.add(jelly, face);
+    this.radius = size * 0.6;
+    this.jellyGroup = new THREE.Group(); // federt beim Hüpfen
+    // weiße Hülle wie die Drohne
+    const shell = this.addHit(new THREE.Mesh(slimeGeo, this.flashMat(new THREE.MeshStandardMaterial({
+      color: DRONE_COLORS[Math.floor(Math.random() * DRONE_COLORS.length)], roughness: 0.3, metalness: 0.1, emissive: 0x202030,
+    }))));
+    shell.scale.setScalar(size);
+    shell.castShadow = true;
+    // farbiger Streifen rundum
+    const band = new THREE.Mesh(slimeGeo, this.flashMat(new THREE.MeshStandardMaterial({
+      color: this.color, roughness: 0.4, emissive: new THREE.Color(this.color).multiplyScalar(0.15),
+    })));
+    band.scale.set(size * 1.03, size * 0.13, size * 1.03);
+    band.position.y = -size * 0.27;
+    // Bildschirm-Gesicht vorne
+    const screen = this.addHit(new THREE.Mesh(droneScreenGeo, droneFaceMat));
+    screen.scale.setScalar(size * 4.3);
+    screen.position.set(0, size * 0.1, size * 0.505);
+    this.screens.push(screen);
+    // Antenne und zwei Füße
+    const antenna = makeAntenna(size * 0.35, size * 0.06, this.color);
+    antenna.position.set(size * 0.22, size * 0.48, 0);
+    this.jellyGroup.add(shell, band, screen, antenna);
+    for (const sx of [-1, 1]) {
+      const foot = new THREE.Mesh(golemGeo, robotDarkMat);
+      foot.scale.set(size * 0.3, size * 0.1, size * 0.4);
+      foot.position.set(sx * size * 0.24, -size * 0.47, size * 0.04);
+      this.jellyGroup.add(foot);
+    }
+    this.muzzle = new THREE.Vector3(0, size * 0.1, size * 0.56);
     this.group.add(this.jellyGroup);
 
     const h = this.size / 2;
@@ -2195,7 +2606,10 @@ class Slime extends Enemy {
     this.wasGrounded = grounded;
 
     const dist = horizontalToPlayer(b.position, eTmp);
-    if (grounded && nowSec >= this.hopAt) {
+    // Nur große Hüpf-Bots schießen – und nur im Stand, mit etwas Abstand zu dir
+    const shooting = this.gen === 0 && this.updateLaserAttack('vertical', this.jellyGroup, this.muzzle, grounded && dist > 1.3 && dist < 5);
+    if (shooting) this.hopAt = Math.max(this.hopAt, nowSec + 0.6);
+    if (grounded && !shooting && nowSec >= this.hopAt) {
       const sp = (0.9 + this.gen * 0.25) * game.speed * Math.min(1, dist / 1.2 + 0.3);
       b.velocity.set(eTmp.x * sp, 2.4 + Math.random() * 0.6, eTmp.z * sp);
       b.wakeUp();
@@ -2208,7 +2622,8 @@ class Slime extends Enemy {
     this.jellyGroup.scale.set(1 + s * 0.5, 1 - s, 1 + s * 0.5);
     this.jellyGroup.position.y = -h * s;
     this.group.position.set(b.position.x, b.position.y, b.position.z);
-    this.group.rotation.y = Math.atan2(eTmp.x, eTmp.z);
+    const look = this.laser ? this.laser.a : eTmp; // beim Schießen in Schussrichtung
+    this.group.rotation.y = Math.atan2(look.x, look.z);
 
     if (dist < 0.35 + this.radius * 0.5) { // hat dich erreicht
       playerHit(this);
@@ -2243,25 +2658,45 @@ const droneScreenGeo = new THREE.CircleGeometry(0.072, 24);
 const droneRingGeo = new THREE.TorusGeometry(0.09, 0.008, 6, 28);
 droneRingGeo.rotateX(Math.PI / 2);
 const droneBladeGeo = new THREE.BoxGeometry(0.17, 0.004, 0.025);
-const droneFaceMat = shared(new THREE.MeshBasicMaterial({ map: (() => {
+// Bildschirm-Gesicht: freundlich (türkis) – beim Laden und Schießen böse (rot)
+function makeScreenTexture(angry) {
   const c = document.createElement('canvas');
   c.width = c.height = 128;
   const ctx = c.getContext('2d');
   ctx.fillStyle = '#16213e';
   ctx.beginPath(); ctx.arc(64, 64, 64, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#7df9ff';
-  ctx.beginPath(); ctx.ellipse(42, 56, 11, 15, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.beginPath(); ctx.ellipse(86, 56, 11, 15, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.strokeStyle = '#7df9ff'; ctx.lineWidth = 7; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.arc(64, 78, 16, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke();
-  ctx.fillStyle = 'rgba(255,140,180,0.6)';
-  ctx.beginPath(); ctx.arc(26, 82, 8, 0, Math.PI * 2); ctx.fill();
-  ctx.beginPath(); ctx.arc(102, 82, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.lineCap = 'round';
+  if (!angry) {
+    ctx.fillStyle = '#7df9ff';
+    ctx.beginPath(); ctx.ellipse(42, 56, 11, 15, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(86, 56, 11, 15, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#7df9ff'; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.arc(64, 78, 16, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,140,180,0.6)';
+    ctx.beginPath(); ctx.arc(26, 82, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(102, 82, 8, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.fillStyle = '#ff3a5c';
+    for (const sx of [-1, 1]) {
+      ctx.save();
+      ctx.translate(64 + sx * 22, 60);
+      ctx.rotate(sx * 0.35);
+      ctx.beginPath(); ctx.ellipse(0, 0, 13, 8, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+    ctx.strokeStyle = '#ff3a5c'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(30, 36); ctx.lineTo(54, 46); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(98, 36); ctx.lineTo(74, 46); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(46, 88); ctx.lineTo(56, 82); ctx.lineTo(64, 88); ctx.lineTo(72, 82); ctx.lineTo(82, 88); ctx.stroke();
+  }
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
-})() }));
+}
+const droneFaceMat = shared(new THREE.MeshBasicMaterial({ map: makeScreenTexture(false) }));
+const angryFaceMat = shared(new THREE.MeshBasicMaterial({ map: makeScreenTexture(true) }));
 const DRONE_COLORS = [0xf4f6ff, 0xffe3f1, 0xe3fff1, 0xfff6d6];
+const DRONE_MUZZLE = new THREE.Vector3(0, 0, 0.13);
 
 class Drone extends Enemy {
   constructor(pos) {
@@ -2274,6 +2709,7 @@ class Drone extends Enemy {
     shell.castShadow = true;
     const screen = this.addHit(new THREE.Mesh(droneScreenGeo, droneFaceMat));
     screen.position.z = 0.104;
+    this.screens.push(screen);
     this.rotor = new THREE.Group();
     const ring = new THREE.Mesh(droneRingGeo, new THREE.MeshStandardMaterial({ color: 0x8fd3ff, roughness: 0.4 }));
     const blades = new THREE.Mesh(droneBladeGeo, new THREE.MeshStandardMaterial({ color: 0x555a66 }));
@@ -2292,7 +2728,7 @@ class Drone extends Enemy {
     this.height = Math.random() * 0.4 - 0.1;
     this.phase = Math.random() * 10;
     this.shootAt = nowSec + 2.5 + Math.random() * 2;
-    this.laser = null;
+    this.laserCooldown = CFG.enemyLaser.cooldown;
   }
   update(dt) {
     const p = this.group.position;
@@ -2312,36 +2748,10 @@ class Drone extends Enemy {
     p.y = Math.max(p.y, floorY + 0.3);
     this.rotor.rotation.y += dt * 25;
     this.body3d.rotation.z = Math.sin(nowSec * 2 + this.phase) * 0.1;
-    this.updateLaser(dt);
-  }
-  updateLaser(dt) {
-    const L = CFG.droneLaser;
-    const p = this.group.position;
-    if (!this.laser) {
-      this.group.lookAt(playerPos);
-      if (nowSec >= this.shootAt) this.laser = startDroneSweep(this);
-      return;
-    }
+    this.updateLaserAttack('horizontal', this.group, DRONE_MUZZLE, true);
     const s = this.laser;
-    s.origin.copy(p);
-    const t = nowSec - s.start;
-    const chargeTime = L.charge / Math.sqrt(game.speed);
-    const sweepTime = L.sweep / Math.sqrt(game.speed);
-    if (t < chargeTime) {
-      updateDroneCharge(s, t / chargeTime);
-      this.group.lookAt(eTmp.copy(p).add(s.a));
-    } else if (t < chargeTime + sweepTime) {
-      const phi = s.from + (s.to - s.from) * ((t - chargeTime) / sweepTime);
-      updateDroneBeam(this, s, phi);
-      this.group.lookAt(eTmp.copy(p).add(s.dir));
-    } else {
-      endDroneSweep(s);
-      this.laser = null;
-      this.shootAt = nowSec + (L.cooldown + Math.random() * 1.5) / game.speed;
-    }
-  }
-  onRemove() {
-    if (this.laser) { endDroneSweep(this.laser); this.laser = null; }
+    if (s) this.group.lookAt(eTmp.copy(p).add(s.firing ? s.dir : s.a)); // schaut in Schussrichtung
+    else this.group.lookAt(playerPos);
   }
   kill(point, dir, cutNormal, byPlayer) {
     if (byPlayer) addScore(this.points);
@@ -2360,7 +2770,7 @@ class Drone extends Enemy {
   }
 }
 
-// ---- Laser-Durchgang der Drohne ----
+// ---- Laser-Durchgang der Gegner ----
 // Der Strahl dreht sich in einer Ebene durch die Drohne: erst zeigt ein roter Fächer diese Ebene (Vorwarnung),
 // dann fegt der Strahl einmal von einer Seite zur anderen. Treffer prüft, ob Kopf oder Oberkörper in der Ebene
 // liegen und der Strahl seit dem letzten Bild über sie hinweggestrichen ist (auch bei schnellem Strahl kein Durchrutschen).
@@ -2397,26 +2807,36 @@ const droneFanMat = shared(new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
 }));
 
-function startDroneSweep(drone) {
-  const L = CFG.droneLaser;
-  const arc = THREE.MathUtils.degToRad(L.arc);
-  const origin = drone.group.position.clone();
+function startSweep(owner, kind, parent, local) {
+  const L = CFG.enemyLaser;
+  const vertical = kind === 'vertical';
+  const arc = THREE.MathUtils.degToRad(vertical ? L.groundArc : L.arc);
+  parent.updateWorldMatrix(true, false);
+  const origin = local.clone().applyMatrix4(parent.matrixWorld);
   camera.getWorldPosition(playerPos);
-  // Ziel: kurz unter dem Kopf (ducken!) oder auf Brusthöhe (Schild!)
+  // Ziel: waagrecht kurz unter dem Kopf (ducken!) oder auf Brusthöhe (Schild!); senkrecht auf den Oberkörper
   const target = playerPos.clone();
-  target.y -= Math.random() < L.chestChance ? 0.4 : 0.05;
+  if (vertical) target.y -= 0.35;
+  else target.y -= Math.random() < L.chestChance ? 0.4 : 0.05;
   const a = target.sub(origin).normalize();
-  // Ebene, die a enthält und sonst waagrecht liegt – dann um a gekippt
   const side = new THREE.Vector3().crossVectors(a, UP);
   if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
   side.normalize();
-  const n = new THREE.Vector3().crossVectors(side, a).normalize();
-  n.applyAxisAngle(a, THREE.MathUtils.degToRad((Math.random() * 2 - 1) * L.tilt));
+  let n;
+  if (vertical) {
+    // senkrechte Ebene durch a, leicht gekippt
+    n = side.clone().applyAxisAngle(a, THREE.MathUtils.degToRad((Math.random() * 2 - 1) * L.groundTilt));
+  } else {
+    // waagrechte Ebene durch a, um a gekippt
+    n = new THREE.Vector3().crossVectors(side, a).normalize();
+    n.applyAxisAngle(a, THREE.MathUtils.degToRad((Math.random() * 2 - 1) * L.tilt));
+  }
   const b = new THREE.Vector3().crossVectors(n, a).normalize();
-  const dirSign = Math.random() < 0.5 ? 1 : -1;
+  if (vertical && b.y < 0) { n.negate(); b.negate(); } // b zeigt nach oben: der Strahl fegt meist vom Boden hoch
+  const dirSign = vertical ? (Math.random() < 0.65 ? 1 : -1) : (Math.random() < 0.5 ? 1 : -1);
   const s = {
     start: nowSec, origin, a, b, n, arc, from: -dirSign * arc / 2, to: dirSign * arc / 2,
-    prevPhi: null, hitDone: false, dir: a.clone(),
+    prevPhi: null, hitDone: false, dir: a.clone(), firing: false, sounds: {},
   };
   // Warnfächer
   s.fan = new THREE.Mesh(new THREE.CircleGeometry(1, 40, -arc / 2, arc), droneFanMat.clone());
@@ -2431,19 +2851,19 @@ function startDroneSweep(drone) {
   s.beam.add(core, glow);
   s.beam.visible = false;
   scene.add(s.beam);
-  // Ladekugel vor der Drohne
+  // Ladekugel an der Mündung
   s.muzzle = new THREE.Mesh(unitSphere, droneMuzzleMat);
   s.muzzle.scale.setScalar(0.001);
-  s.muzzle.position.set(0, 0, 0.13);
-  drone.group.add(s.muzzle);
+  s.muzzle.position.copy(local);
+  parent.add(s.muzzle);
   // Warnung: beide Controller brummen leise
   for (const c of controllers) haptic(c, 0.25, 120);
   return s;
 }
 
-function updateDroneCharge(s, k) {
+function updateSweepCharge(s, k) {
   // Fächer pulsiert immer schneller, Ladekugel wächst
-  const reach = Math.min(CFG.droneLaser.range, environmentDistance(s.origin, s.a, CFG.droneLaser.range) + 0.3);
+  const reach = Math.min(CFG.enemyLaser.range, environmentDistance(s.origin, s.a, CFG.enemyLaser.range) + 0.3);
   s.fan.matrix.makeBasis(dlTmp.copy(s.a).multiplyScalar(reach), dlTmp2.copy(s.b).multiplyScalar(reach), s.n);
   s.fan.matrix.setPosition(s.origin);
   const u = s.fan.material.uniforms;
@@ -2476,14 +2896,14 @@ function shieldOnSegment(a, b, out) {
 
 const playerBodyPoints = [
   { dy: 0, r: 0.13 },    // Kopf
-  { dy: -0.4, r: 0.2 },  // Oberkörper
+  { dy: -0.35, r: 0.2 }, // Oberkörper
 ];
 
-function updateDroneBeam(drone, s, phi) {
+function updateSweepBeam(owner, s, phi) {
   s.fan.visible = false;
   s.muzzle.scale.setScalar(0.03);
   s.dir.copy(s.a).multiplyScalar(Math.cos(phi)).addScaledVector(s.b, Math.sin(phi));
-  const range = CFG.droneLaser.range;
+  const range = CFG.enemyLaser.range;
   let len = environmentDistance(s.origin, s.dir, range);
   // Schild im Weg? Dann endet der Strahl dort
   const end = dlHit.copy(s.origin).addScaledVector(s.dir, len);
@@ -2515,19 +2935,21 @@ function updateDroneBeam(drone, s, phi) {
       if (theta < lo - pad || theta > hi + pad) continue;  // Strahl ist nicht über diesen Punkt gestrichen
       if (shieldOnSegment(s.origin, P)) continue;          // Schild dazwischen
       s.hitDone = true;
-      playerHit(drone);
+      playerHit(owner);
       break;
     }
   }
   s.prevPhi = phi;
 }
 
-function endDroneSweep(s) {
+function endSweep(s) {
   scene.remove(s.fan);
   s.fan.geometry.dispose();
   s.fan.material.dispose();
   scene.remove(s.beam);
   s.muzzle.parent?.remove(s.muzzle);
+  s.sounds.charge?.stop();
+  s.sounds.beam?.stop();
 }
 
 // ================= Schutzschild =================
@@ -2582,11 +3004,12 @@ function updateShield(controller, dt) {
   const gripHeld = ud.inputSource?.gamepad?.buttons?.[1]?.pressed ?? false;
   if (sh.exhausted && sh.energy >= S.restart) sh.exhausted = false;
   const want = gripHeld && ud.mode !== 'sword' && !sh.exhausted;
-  if (want && !sh.on) haptic(controller, 0.3, 40);
+  if (want && !sh.on) { haptic(controller, 0.3, 40); sfx.shieldOn(controller); }
+  if (!want && sh.on) sfx.shieldOff(controller);
   sh.on = want;
   if (sh.on) {
     sh.energy -= S.drain * dt;
-    if (sh.energy <= 0) { sh.energy = 0; sh.exhausted = true; sh.on = false; haptic(controller, 1, 200); }
+    if (sh.energy <= 0) { sh.energy = 0; sh.exhausted = true; sh.on = false; haptic(controller, 1, 200); sfx.shieldOff(controller); }
   } else {
     sh.energy = Math.min(1, sh.energy + S.recharge * dt);
   }
@@ -2618,23 +3041,24 @@ function shieldStruck(controller, point, sweep) {
   }
   if (Math.random() < 0.6) emitSparks(point, 0x8fe3ff, 2, 1.5);
   haptic(controller, 0.7, 30);
+  if (nowSec - (sh.lastHitSound ?? 0) > 0.09) { sh.lastHitSound = nowSec; sfx.shieldHit(point); }
 }
 
-// ---- Klötzchen-Golem: wackelt auf dich zu und zerfällt in seine Einzelklötze ----
-const golemGeo = new THREE.BoxGeometry(1, 1, 1);
+// ---- Lauf-Roboter: stapft auf dich zu, bleibt auf Abstand und schießt mit der Schulterkanone; zerfällt in Einzelteile ----
 
 class Golem extends Enemy {
   constructor(pos) {
     super('golem', 1);
     this.points = 100;
     this.radius = 0.24;
-    const pick = () => COLORS[Math.floor(Math.random() * COLORS.length)];
-    const torsoColor = pick(), headColor = pick(), limbColor = pick();
-    this.color = torsoColor;
+    const shellColor = DRONE_COLORS[Math.floor(Math.random() * DRONE_COLORS.length)];
+    const accent = COLORS[Math.floor(Math.random() * COLORS.length)];
+    const metal = 0x8a93a6;
+    this.color = shellColor;
     this.parts = [];
-    const part = (parent, size, pos, color) => {
+    const part = (parent, size, pos, color, opts = {}) => {
       const m = this.addHit(new THREE.Mesh(golemGeo, this.flashMat(
-        new THREE.MeshStandardMaterial({ color, roughness: 0.35, metalness: 0.05 }))));
+        new THREE.MeshStandardMaterial({ color, roughness: 0.3, metalness: opts.metal ? 0.5 : 0.1, emissive: 0x15151f }))));
       m.scale.set(size[0], size[1], size[2]);
       m.position.set(pos[0], pos[1], pos[2]);
       m.castShadow = true;
@@ -2644,17 +3068,33 @@ class Golem extends Enemy {
     };
     this.bodyGroup = new THREE.Group(); // wippt beim Laufen
     const pivot = (x, y) => { const g = new THREE.Group(); g.position.set(x, y, 0); return g; };
+    // Beine aus Metall mit farbigen Füßen
     this.legL = pivot(-0.055, 0.14); this.legR = pivot(0.055, 0.14);
-    part(this.legL, [0.08, 0.14, 0.09], [0, -0.07, 0], limbColor);
-    part(this.legR, [0.08, 0.14, 0.09], [0, -0.07, 0], limbColor);
-    part(this.bodyGroup, [0.2, 0.18, 0.13], [0, 0.23, 0], torsoColor);
+    for (const leg of [this.legL, this.legR]) {
+      part(leg, [0.06, 0.12, 0.07], [0, -0.06, 0], metal, { metal: true });
+      part(leg, [0.08, 0.03, 0.11], [0, -0.125, 0.012], accent);
+    }
+    // Rumpf: weiße Hülle mit farbigem Brustschild
+    part(this.bodyGroup, [0.2, 0.18, 0.13], [0, 0.23, 0], shellColor);
+    part(this.bodyGroup, [0.12, 0.07, 0.02], [0, 0.25, 0.07], accent);
     this.armL = pivot(-0.135, 0.31); this.armR = pivot(0.135, 0.31);
-    part(this.armL, [0.06, 0.15, 0.07], [0, -0.075, 0], limbColor);
-    part(this.armR, [0.06, 0.15, 0.07], [0, -0.075, 0], limbColor);
-    part(this.bodyGroup, [0.15, 0.14, 0.14], [0, 0.395, 0], headColor);
-    const face = makeFace(0.022, 0.035, 0.018);
-    face.position.set(0, 0.405, 0.075);
-    this.bodyGroup.add(this.armL, this.armR, face);
+    part(this.armL, [0.05, 0.14, 0.06], [0, -0.07, 0], metal, { metal: true });
+    part(this.armR, [0.05, 0.14, 0.06], [0, -0.07, 0], metal, { metal: true });
+    // Kopf mit Bildschirm-Gesicht und Antenne
+    part(this.bodyGroup, [0.16, 0.14, 0.14], [0, 0.395, 0], shellColor);
+    const screen = this.addHit(new THREE.Mesh(droneScreenGeo, droneFaceMat));
+    screen.scale.setScalar(0.8);
+    screen.position.set(0, 0.4, 0.0715);
+    this.screens.push(screen);
+    const antenna = makeAntenna(0.07, 0.012, accent);
+    antenna.position.set(-0.05, 0.465, 0);
+    // Schulterkanone rechts
+    const cannon = new THREE.Mesh(robotCannonGeo, robotDarkMat);
+    cannon.position.set(0.15, 0.36, 0.03);
+    const ring = new THREE.Mesh(robotCannonRingGeo, additiveMaterial(accent, 0.9));
+    ring.position.set(0.15, 0.36, 0.09);
+    this.muzzle = new THREE.Vector3(0.15, 0.36, 0.11);
+    this.bodyGroup.add(this.armL, this.armR, screen, antenna, cannon, ring);
     this.group.add(this.legL, this.legR, this.bodyGroup);
 
     // Unsichtbarer, kinematischer Körper: der Golem schiebt Klötze beiseite
@@ -2667,25 +3107,32 @@ class Golem extends Enemy {
   center(out) { return out.set(this.body.position.x, floorY + 0.25, this.body.position.z); }
   knock(v) {
     this.vel.x += v.x; this.vel.z += v.z;
-    if (Math.hypot(v.x, v.z) > 3.5) this.kill(null, v.clone().normalize(), null, true); // starker Stoß: fällt auseinander
+    if (Math.hypot(v.x, v.z) > 3.5) { // starker Stoß: fällt auseinander
+      sfx.explode(this.center(new THREE.Vector3()));
+      this.kill(null, v.clone().normalize(), null, true);
+    }
   }
   update(dt) {
     const b = this.body;
     const dist = horizontalToPlayer(b.position, eTmp);
-    const walk = 0.35 * game.speed;
+    // Schießt aus 1,4–5 m Entfernung; bleibt dafür stehen. Sonst stapft er bis auf ca. 1,8 m heran.
+    const shooting = this.updateLaserAttack('vertical', this.bodyGroup, this.muzzle, dist > 1.4 && dist < 5);
+    const walking = !shooting && dist > 1.8;
+    const walk = walking ? 0.35 * game.speed : 0;
     this.vel.multiplyScalar(Math.max(0, 1 - dt * 3));
     b.velocity.set(eTmp.x * walk + this.vel.x, 0, eTmp.z * walk + this.vel.z);
     b.position.y = floorY + 0.24;
     this.group.position.set(b.position.x, floorY, b.position.z);
-    this.group.rotation.y = Math.atan2(eTmp.x, eTmp.z);
+    const look = this.laser ? this.laser.a : eTmp;
+    this.group.rotation.y = Math.atan2(look.x, look.z);
     b.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), this.group.rotation.y);
 
-    this.phase += dt * 7 * game.speed;
-    const sw = Math.sin(this.phase);
-    this.legL.rotation.x = sw * 0.5;
-    this.legR.rotation.x = -sw * 0.5;
-    this.armL.rotation.x = -sw * 0.6;
-    this.armR.rotation.x = sw * 0.6;
+    if (walking) this.phase += dt * 7 * game.speed;
+    const sw = walking ? Math.sin(this.phase) : 0;
+    this.legL.rotation.x = THREE.MathUtils.lerp(this.legL.rotation.x, sw * 0.5, Math.min(1, dt * 10));
+    this.legR.rotation.x = -this.legL.rotation.x;
+    this.armL.rotation.x = -this.legL.rotation.x * 1.2;
+    this.armR.rotation.x = shooting ? THREE.MathUtils.lerp(this.armR.rotation.x, -0.5, Math.min(1, dt * 6)) : -this.armL.rotation.x;
     this.bodyGroup.position.y = Math.abs(sw) * 0.015;
     this.bodyGroup.rotation.z = sw * 0.07;
 
@@ -2952,11 +3399,16 @@ function findPortal() {
 
 function spawnEnemy(type) {
   camera.getWorldPosition(playerPos);
-  if (type === 'slime') return new Slime(spawnPoint(3.2).setY(floorY + 0.4));
-  if (type === 'golem') return new Golem(spawnPoint(3.2));
-  if (type === 'drone') return new Drone(spawnPoint(2.4).setY(playerPos.y + 0.1));
-  const portal = findPortal();
-  return new Ufo(portal.pos, portal.normal);
+  let e;
+  if (type === 'slime') e = new Slime(spawnPoint(3.2).setY(floorY + 0.4));
+  else if (type === 'golem') e = new Golem(spawnPoint(3.2));
+  else if (type === 'drone') e = new Drone(spawnPoint(2.4).setY(playerPos.y + 0.1));
+  else {
+    const portal = findPortal();
+    e = new Ufo(portal.pos, portal.normal);
+  }
+  sfx.spawn(e.center(new THREE.Vector3()));
+  return e;
 }
 
 function clearEnemies() {
@@ -2980,7 +3432,7 @@ const GAME_MODES = ['sandbox', 'endless', 'waves'];
 const GAME_NAMES = { sandbox: 'Sandkasten', endless: 'Endlos', waves: 'Wellen' };
 const MAX_LIVES = 3;
 const game = {
-  mode: 'sandbox', state: 'playing', score: 0, lives: MAX_LIVES, wave: 0, queue: [],
+  mode: SETTINGS.mode, state: 'playing', score: 0, lives: MAX_LIVES, wave: 0, queue: [],
   nextSpawn: 0, timer: 0, speed: 1, started: 0, sandboxType: 0,
 };
 
@@ -3007,19 +3459,26 @@ function startGame() {
   if (game.mode === 'waves') nextWave();
 }
 
+// Im Menü ausgewählte Gegner (das Wand-Ufo nur, wenn es Klötze zum Klauen gibt)
+function enabledEnemyTypes() {
+  const list = ENEMY_TYPES.filter(t => SETTINGS.enemies[t] && (t !== 'ufo' || SETTINGS.blocks));
+  return list.length ? list : ['drone'];
+}
+const randomEnemyType = () => { const l = enabledEnemyTypes(); return l[Math.floor(Math.random() * l.length)]; };
+
 function waveList(n) {
-  if (n === 1) return ['slime', 'slime'];
-  if (n === 2) return ['slime', 'golem', 'slime'];
-  if (n === 3) return ['golem', 'drone', 'slime', 'golem'];
-  if (n === 4) return ['ufo', 'slime', 'golem', 'drone'];
-  const list = [];
-  let ufos = 0;
-  for (let i = 0; i < 2 + n; i++) {
-    let t = ENEMY_TYPES[Math.floor(Math.random() * ENEMY_TYPES.length)];
-    if (t === 'ufo' && ++ufos > 2) t = 'slime';
-    list.push(t);
+  const fixed = [['slime', 'slime'], ['slime', 'golem', 'slime'], ['golem', 'drone', 'slime', 'golem'], ['ufo', 'slime', 'golem', 'drone']];
+  const allowed = enabledEnemyTypes();
+  let list;
+  if (n <= fixed.length) {
+    list = fixed[n - 1].map(t => allowed.includes(t) ? t : randomEnemyType());
+  } else {
+    list = [];
+    for (let i = 0; i < 2 + n; i++) list.push(randomEnemyType());
   }
-  return list;
+  // höchstens zwei Ufos pro Welle
+  let ufos = 0;
+  return list.map(t => (t === 'ufo' && ++ufos > 2) ? (allowed.find(x => x !== 'ufo') ?? 'drone') : t);
 }
 
 function nextWave() {
@@ -3028,6 +3487,7 @@ function nextWave() {
   game.speed = Math.min(1.8, 1 + 0.07 * (game.wave - 1));
   game.nextSpawn = nowSec + 2;
   game.state = 'playing';
+  sfx.jingle('wave');
   showMessage(`Welle ${game.wave}`, `${game.queue.length} Gegner`, 2.5);
 }
 
@@ -3048,6 +3508,7 @@ function loseLife(title) {
 
 function playerHit() {
   damageFlash = 1;
+  sfx.hurt();
   for (const c of controllers) haptic(c, 1, 200);
   loseLife('Autsch!');
 }
@@ -3060,6 +3521,7 @@ function blockStolen() {
 function gameOver() {
   game.state = 'over';
   game.timer = nowSec + 6;
+  sfx.jingle('over');
   clearEnemies();
   const best = loadHighscore(game.mode);
   const record = game.score > best;
@@ -3088,6 +3550,7 @@ function updateGame(dt) {
         game.score += bonus;
         game.state = 'between';
         game.timer = nowSec + 3.5;
+        sfx.jingle('clear');
         showMessage('Welle geschafft!', `+${bonus} Bonus`, 2.5);
       }
     } else if (game.state === 'between' && nowSec >= game.timer) {
@@ -3099,9 +3562,11 @@ function updateGame(dt) {
     if (nowSec >= game.nextSpawn) {
       game.nextSpawn = nowSec + Math.max(1.8, 5 - t / 40);
       if (mainEnemyCount() < 6) {
-        let type = ENEMY_TYPES[Math.floor(Math.random() * ENEMY_TYPES.length)];
-        if (type === 'ufo' && (objects.length === 0 || enemies.filter(e => e.type === 'ufo').length >= 2)) type = 'slime';
-        spawnEnemy(type);
+        let type = randomEnemyType();
+        if (type === 'ufo' && (objects.length === 0 || enemies.filter(e => e.type === 'ufo').length >= 2)) {
+          type = enabledEnemyTypes().find(t => t !== 'ufo') ?? null;
+        }
+        if (type) spawnEnemy(type);
       }
     }
   }
@@ -3166,7 +3631,8 @@ function showMessage(title, sub, seconds = 2) {
 function updateGameUi(dt) {
   let text;
   if (game.mode === 'sandbox') {
-    text = `Sandkasten  ·  A/X: ${ENEMY_NAMES[ENEMY_TYPES[game.sandboxType]]} rufen  ·  B/Y halten: Modus`;
+    const types = enabledEnemyTypes();
+    text = `Sandkasten  ·  A/X: ${ENEMY_NAMES[types[game.sandboxType % types.length]]} rufen  ·  B/Y halten: Modus`;
   } else if (game.mode === 'endless') {
     text = `Endlos  ·  ${game.score} Punkte  ·  Rekord ${loadHighscoreCached('endless')}`;
   } else {
@@ -3213,6 +3679,7 @@ function setMode(controller, mode) {
   if (ud.mode === 'push' || ud.mode === 'pull') ud.settings[ud.mode] = { angle: ud.angle, power: ud.power };
   ud.mode = mode;
   ud.active = false;
+  if (ud.hum) { ud.hum.stop(); ud.hum = null; }
   const repulsor = mode === 'push' || mode === 'pull';
   if (repulsor) {
     const s = ud.settings[mode] ?? { angle: CFG[mode].angle, power: 1 }; // Startwerte; danach per Stick verstellbar
@@ -3273,6 +3740,7 @@ for (let i = 0; i < 2; i++) {
       }
     } else if (ud.mode !== 'sword') {
       ud.active = true; // Ansaugen, Laser, Pistole: solange der Trigger gehalten wird
+      if (ud.mode === 'pull') sfx.pull(controller);
     }
   });
   controller.addEventListener('selectend', () => { controller.userData.active = false; }); // losgelassen
@@ -3291,12 +3759,88 @@ for (let i = 0; i < 2; i++) {
 // 'plane-detection' liefert die Flächen aus dem Raumscan (die Quest fragt einmal nach der Erlaubnis für Raumdaten)
 document.body.appendChild(ARButton.createButton(renderer, { optionalFeatures: ['local-floor', 'plane-detection', 'hit-test'] }));
 
-spawnWall(camera.position, new THREE.Vector3(0, 0, -1)); // Vorschau am Desktop
+if (SETTINGS.blocks) spawnWall(camera.position, new THREE.Vector3(0, 0, -1)); // Vorschau am Desktop
 if (urlParams.has('jungledemo') && CFG.jungle.enabled) jungleDemo();
 
 let waitingForSpawn = false;
 let sessionStart = 0;
+// ================= Menü auf der Startseite =================
+function bindMenu() {
+  const $ = (sel) => document.querySelector(sel);
+  for (const r of document.querySelectorAll('#menu input[name=mode]')) {
+    r.checked = r.value === SETTINGS.mode;
+    r.addEventListener('change', () => {
+      SETTINGS.mode = r.value;
+      game.mode = r.value;
+      saveSettings();
+    });
+  }
+  const enemyBoxes = [...document.querySelectorAll('#menu input[data-enemy]')];
+  const refreshUfo = () => {
+    const ufo = enemyBoxes.find(b => b.dataset.enemy === 'ufo');
+    ufo.disabled = !SETTINGS.blocks;
+    ufo.checked = SETTINGS.enemies.ufo && SETTINGS.blocks;
+    $('#ufoLabel').classList.toggle('off', !SETTINGS.blocks);
+  };
+  for (const b of enemyBoxes) {
+    b.checked = SETTINGS.enemies[b.dataset.enemy];
+    b.addEventListener('change', () => {
+      SETTINGS.enemies[b.dataset.enemy] = b.checked;
+      // mindestens ein Gegner muss übrig bleiben
+      if (!ENEMY_TYPES.some(t => SETTINGS.enemies[t] && (t !== 'ufo' || SETTINGS.blocks))) {
+        b.checked = true;
+        SETTINGS.enemies[b.dataset.enemy] = true;
+      }
+      game.sandboxType = 0;
+      saveSettings();
+    });
+  }
+  const blocks = $('#optBlocks');
+  blocks.checked = SETTINGS.blocks;
+  blocks.addEventListener('change', () => {
+    SETTINGS.blocks = blocks.checked;
+    if (!SETTINGS.blocks && !ENEMY_TYPES.some(t => t !== 'ufo' && SETTINGS.enemies[t])) {
+      SETTINGS.enemies.drone = true; // nur das Ufo war an: Drohne dazunehmen
+      enemyBoxes.find(b => b.dataset.enemy === 'drone').checked = true;
+    }
+    refreshUfo();
+    saveSettings();
+    if (!renderer.xr.isPresenting) respawnInFront();
+  });
+  refreshUfo();
+  const jungle = $('#optJungle');
+  jungle.checked = SETTINGS.jungle;
+  jungle.addEventListener('change', () => {
+    SETTINGS.jungle = jungle.checked;
+    CFG.jungle.enabled = jungle.checked;
+    if (!jungle.checked) clearJungle();
+    saveSettings();
+  });
+  const sound = $('#optSound'), volume = $('#optVolume');
+  sound.checked = SETTINGS.sound;
+  volume.value = SETTINGS.volume;
+  sound.addEventListener('change', () => { SETTINGS.sound = sound.checked; sfx.applyVolume(); saveSettings(); });
+  volume.addEventListener('input', () => { SETTINGS.volume = Number(volume.value); sfx.applyVolume(); saveSettings(); });
+  $('#soundTest').addEventListener('click', () => {
+    sfx.resume();
+    // Probe: eine Drohne lädt links von dir auf und schießt
+    setTimeout(() => {
+      const pos = new THREE.Object3D();
+      camera.getWorldPosition(pos.position);
+      camera.getWorldDirection(eTmp);
+      pos.position.add(new THREE.Vector3(-eTmp.z, 0, eTmp.x).multiplyScalar(-1.5));
+      scene.add(pos);
+      sfx.charge(pos, 1.2);
+      setTimeout(() => { sfx.beam(pos, 0.9); setTimeout(() => scene.remove(pos), 1200); }, 1200);
+    }, 100);
+  });
+}
+bindMenu();
+
+// Browser erlauben Ton erst nach einer Berührung/einem Klick
+document.addEventListener('pointerdown', () => sfx.resume());
 renderer.xr.addEventListener('sessionstart', () => {
+  sfx.resume();
   clearEnemies();
   floorSource = 'none';
   planeFloorY = null;
@@ -3379,6 +3923,7 @@ renderer.setAnimationLoop((time, frame) => {
   updateSparks(dt);
 
   updateHud(now);
+  sfx.update();
   renderer.render(scene, camera);
 });
 </script>
