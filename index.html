@@ -24,7 +24,7 @@
 <div id="info">
   <h1>Repulsor</h1>
   <p>Auf der Quest 3 unten auf „START AR“ tippen.</p>
-  <p>Linker Trigger halten: ansaugen · Rechter Trigger drücken: Druckwelle · Grip: neue Mauer</p>
+  <p>Linker Trigger halten: ansaugen · Rechter Trigger drücken: Druckwelle · Grip halten: Schutzschild · A oder X 1 Sekunde halten: neue Mauer</p>
   <p>Sticks: links/rechts = Öffnungswinkel, oben/unten = Stärke</p>
   <p>Blöcke schweben? Controller auf den Boden halten und A oder X drücken.</p>
   <p>B oder Y kurz drücken: Diagnose-Anzeige ein/aus</p>
@@ -104,6 +104,25 @@ const CFG = {
     maxObjects: 160,      // mehr Teile gleichzeitig nicht – sonst verschwinden die ältesten Trümmer
     minPieceVolume: 2e-4, // kleinere Bruchstücke zerfallen zu Funken (m³)
     immune: 0.2,          // frische Bruchstücke sind so lange unverwundbar (sonst zerlegt ein Hieb alles auf einmal)
+  },
+  // Laser-Drohne: lädt auf (Warnfächer), dann fegt ein Laserstrahl in einem Bogen durch den Raum
+  droneLaser: {
+    charge: 1.3,      // Vorwarnzeit, in der der rote Fächer zeigt, wo der Strahl gleich durchgeht (Sekunden)
+    sweep: 1.0,       // so lange dauert ein Durchgang (Sekunden)
+    arc: 110,         // Breite des Bogens (Grad)
+    tilt: 22,         // so schräg kann der Fächer stehen (Grad) – dann tritt man zur tieferen Seite weg
+    chestChance: 0.3, // Anteil der Durchgänge auf Brusthöhe (Ducken reicht kaum – Schild benutzen!)
+    cooldown: 4.5,    // Pause zwischen zwei Durchgängen (Sekunden, etwas Zufall kommt dazu)
+    range: 9,         // Reichweite (Meter); echte Wände stoppen den Strahl
+  },
+  // Schutzschild: Grip gedrückt halten (nicht in der Schwert-Hand)
+  shield: {
+    radius: 0.3,      // Größe (Meter)
+    distance: 0.14,   // Abstand vor der Hand (Meter)
+    drain: 0.1,       // Energieverbrauch pro Sekunde, solange es an ist (1 = voll)
+    hitCost: 0.25,    // Energie pro abgewehrtem Laser-Durchgang
+    recharge: 0.3,    // Aufladen pro Sekunde, wenn es aus ist
+    restart: 0.25,    // nach völliger Erschöpfung erst ab dieser Energie wieder nutzbar
   },
   // Licht
   light: {
@@ -1455,12 +1474,15 @@ function updateStick(controller, dt, now) {
   }
 
   // A- bzw. X-Taste: Controller auf den Boden halten und drücken = Boden hier festlegen
+  // Mit erhobener Hand: kurz drücken = Gegner rufen (Sandkasten) bzw. neu starten, 1 Sekunde halten = neue Mauer
   const buttonA = ud.inputSource?.gamepad?.buttons?.[4]?.pressed ?? false;
-  // Mit erhobener Hand (im Sandkasten): einen Gegner rufen
   if (buttonA && !ud.prevA) {
+    ud.aDown = now;
+    ud.aDone = false;
     ud.grip.getWorldPosition(gripPos);
     camera.getWorldPosition(headPos);
     if (gripPos.y < headPos.y - 0.9) {
+      ud.aDone = true;
       setFloor(gripPos.y - 0.03); // der Controller-Ring liegt ein paar Zentimeter über dem Boden
       floorSource = 'manual';
       respawnInFront();
@@ -1468,7 +1490,18 @@ function updateStick(controller, dt, now) {
       ud.showUntil = now + S.labelSeconds;
       ud.labelOverride = 'Boden gesetzt';
       ud.labelColor = 0xffffff;
-    } else if (game.mode === 'sandbox') {
+    }
+  }
+  if (buttonA && !ud.aDone && now - ud.aDown > 0.8) { // lang gehalten: neue Mauer
+    ud.aDone = true;
+    respawnInFront();
+    haptic(controller, 0.8, 120);
+    ud.showUntil = now + S.labelSeconds;
+    ud.labelOverride = 'Neue Mauer';
+    ud.labelColor = 0xffffff;
+  }
+  if (!buttonA && ud.prevA && !ud.aDone) { // kurz gedrückt
+    if (game.mode === 'sandbox') {
       const type = ENEMY_TYPES[game.sandboxType];
       game.sandboxType = (game.sandboxType + 1) % ENEMY_TYPES.length;
       spawnEnemy(type);
@@ -1570,7 +1603,7 @@ function updateWaves(dt) {
       body.applyImpulse(impulse, offset);
     }
 
-    // Gegner: wegstoßen und etwas Schaden; Seifenblasen werden zurückgepustet
+    // Gegner: wegstoßen und etwas Schaden
     for (const e of [...enemies]) {
       if (e.dead || w.hit.has(e)) continue;
       e.center(toObj).sub(w.origin);
@@ -1984,7 +2017,7 @@ function updateSword(controller, dt, time) {
 // ================= Gegner =================
 // Alle Gegner sind niedlich: Kulleraugen, Lächeln, Pastellfarben. Jeder kann von jeder Waffe getroffen werden.
 const ENEMY_TYPES = ['slime', 'drone', 'golem', 'ufo'];
-const ENEMY_NAMES = { slime: 'Glibber-Würfel', drone: 'Blubber-Drohne', golem: 'Klötzchen-Golem', ufo: 'Wand-Ufo' };
+const ENEMY_NAMES = { slime: 'Glibber-Würfel', drone: 'Laser-Drohne', golem: 'Klötzchen-Golem', ufo: 'Wand-Ufo' };
 const enemies = [];
 const portals = [];
 const playerPos = new THREE.Vector3();
@@ -2040,7 +2073,7 @@ class Enemy {
     this.type = type;
     this.hp = this.maxHp = hp;
     this.dead = false;
-    this.minor = false;      // Seifenblasen zählen nicht als richtige Gegner
+    this.minor = false;      // Nebenfiguren zählen nicht als richtige Gegner
     this.immuneUntil = nowSec + 0.2;
     this.swordUntil = 0;
     this.flash = 0;
@@ -2203,7 +2236,7 @@ class Slime extends Enemy {
   }
 }
 
-// ---- Blubber-Drohne: schwebt um dich herum und pustet langsame Seifenblasen ----
+// ---- Laser-Drohne: schwebt um dich herum, lädt auf und fegt mit einem Laserstrahl durch den Raum ----
 const droneShellGeo = new THREE.SphereGeometry(0.12, 24, 16);
 droneShellGeo.scale(1, 1, 0.85);
 const droneScreenGeo = new THREE.CircleGeometry(0.072, 24);
@@ -2259,6 +2292,7 @@ class Drone extends Enemy {
     this.height = Math.random() * 0.4 - 0.1;
     this.phase = Math.random() * 10;
     this.shootAt = nowSec + 2.5 + Math.random() * 2;
+    this.laser = null;
   }
   update(dt) {
     const p = this.group.position;
@@ -2271,20 +2305,43 @@ class Drone extends Enemy {
     eTmp2.sub(p);
     const d = eTmp2.length();
     eTmp2.setLength(Math.min(1.2 * game.speed, d * 1.5));
+    if (this.laser) eTmp2.set(0, 0, 0); // beim Laden und Schießen in der Luft stehen bleiben
     this.move.lerp(eTmp2, Math.min(1, dt * 2));
     p.addScaledVector(this.move, dt).addScaledVector(this.vel, dt);
     this.vel.multiplyScalar(Math.max(0, 1 - dt * 2.5));
     p.y = Math.max(p.y, floorY + 0.3);
-    this.group.lookAt(playerPos);
     this.rotor.rotation.y += dt * 25;
     this.body3d.rotation.z = Math.sin(nowSec * 2 + this.phase) * 0.1;
-
-    if (nowSec >= this.shootAt) {
-      this.shootAt = nowSec + (3.5 + Math.random() * 1.5) / game.speed;
-      eTmp.copy(playerPos).sub(p).normalize();
-      new Bubble(p.clone().addScaledVector(eTmp, 0.16), eTmp.clone());
-      this.vel.addScaledVector(eTmp, -0.3); // kleiner Rückstoß
+    this.updateLaser(dt);
+  }
+  updateLaser(dt) {
+    const L = CFG.droneLaser;
+    const p = this.group.position;
+    if (!this.laser) {
+      this.group.lookAt(playerPos);
+      if (nowSec >= this.shootAt) this.laser = startDroneSweep(this);
+      return;
     }
+    const s = this.laser;
+    s.origin.copy(p);
+    const t = nowSec - s.start;
+    const chargeTime = L.charge / Math.sqrt(game.speed);
+    const sweepTime = L.sweep / Math.sqrt(game.speed);
+    if (t < chargeTime) {
+      updateDroneCharge(s, t / chargeTime);
+      this.group.lookAt(eTmp.copy(p).add(s.a));
+    } else if (t < chargeTime + sweepTime) {
+      const phi = s.from + (s.to - s.from) * ((t - chargeTime) / sweepTime);
+      updateDroneBeam(this, s, phi);
+      this.group.lookAt(eTmp.copy(p).add(s.dir));
+    } else {
+      endDroneSweep(s);
+      this.laser = null;
+      this.shootAt = nowSec + (L.cooldown + Math.random() * 1.5) / game.speed;
+    }
+  }
+  onRemove() {
+    if (this.laser) { endDroneSweep(this.laser); this.laser = null; }
   }
   kill(point, dir, cutNormal, byPlayer) {
     if (byPlayer) addScore(this.points);
@@ -2303,61 +2360,264 @@ class Drone extends Enemy {
   }
 }
 
-// ---- Seifenblase (von der Drohne): platzt an dir, Druckwelle pustet sie zurück ----
-const bubbleGeo = new THREE.SphereGeometry(0.07, 20, 14);
-const bubbleShineGeo = new THREE.SphereGeometry(0.018, 8, 6);
+// ---- Laser-Durchgang der Drohne ----
+// Der Strahl dreht sich in einer Ebene durch die Drohne: erst zeigt ein roter Fächer diese Ebene (Vorwarnung),
+// dann fegt der Strahl einmal von einer Seite zur anderen. Treffer prüft, ob Kopf oder Oberkörper in der Ebene
+// liegen und der Strahl seit dem letzten Bild über sie hinweggestrichen ist (auch bei schnellem Strahl kein Durchrutschen).
+const DRONE_LASER_COLOR = 0xff2a55;
+const droneBeamGeo = (r) => {
+  const g = new THREE.CylinderGeometry(r, r, 1, 8, 1, true);
+  g.rotateX(Math.PI / 2);
+  g.translate(0, 0, 0.5); // Länge 1 nach +z → per scale.z auf Länge strecken
+  return g;
+};
+const droneBeamCoreGeo = droneBeamGeo(0.004);
+const droneBeamGlowGeo = droneBeamGeo(0.016);
+const droneBeamCoreMat = shared(additiveMaterial(0xffd6e0, 1));
+const droneBeamGlowMat = shared(additiveMaterial(DRONE_LASER_COLOR, 0.5));
+const droneMuzzleMat = shared(additiveMaterial(DRONE_LASER_COLOR, 0.9));
+const dlTmp = new THREE.Vector3(), dlTmp2 = new THREE.Vector3(), dlHit = new THREE.Vector3();
 
-class Bubble extends Enemy {
-  constructor(pos, dir) {
-    super('bubble', 0.01);
-    this.minor = true;
-    this.points = 10;
-    this.radius = 0.08;
-    this.color = 0xbfefff;
-    this.immuneUntil = 0;
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xbfefff, roughness: 0.05, metalness: 0.2, transparent: true, opacity: 0.35,
-      emissive: 0x335566, depthWrite: false,
-    });
-    const ball = this.addHit(new THREE.Mesh(bubbleGeo, mat));
-    const shine = new THREE.Mesh(bubbleShineGeo, additiveMaterial(0xffffff, 0.7));
-    shine.position.set(0.03, 0.035, 0.04);
-    this.group.add(ball, shine);
-    this.group.position.copy(pos);
-    this.dir = dir;
-    this.speed = 0.9 * game.speed;
-    this.reflected = false;
-    this.life = 12;
+// Warnfächer: durchsichtige Laser-Streifen, die von der Drohne nach außen wandern, Rand und Mitte heller
+const droneFanMat = shared(new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uCharge: { value: 0 }, uColor: { value: new THREE.Color(DRONE_LASER_COLOR) }, uReach: { value: 1 } },
+  vertexShader: `varying vec2 vPos; void main() { vPos = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    varying vec2 vPos;
+    uniform float uTime, uCharge, uReach;
+    uniform vec3 uColor;
+    void main() {
+      float r = length(vPos);
+      float m = r * uReach;                                   // Abstand in Metern
+      float stripes = smoothstep(0.75, 1.0, fract(m * 2.5 - uTime * (2.0 + uCharge * 4.0)));
+      float fade = smoothstep(1.0, 0.6, r);
+      float a = (0.025 + stripes * (0.12 + uCharge * 0.18)) * fade;
+      gl_FragColor = vec4(uColor, a);
+    }`,
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+}));
+
+function startDroneSweep(drone) {
+  const L = CFG.droneLaser;
+  const arc = THREE.MathUtils.degToRad(L.arc);
+  const origin = drone.group.position.clone();
+  camera.getWorldPosition(playerPos);
+  // Ziel: kurz unter dem Kopf (ducken!) oder auf Brusthöhe (Schild!)
+  const target = playerPos.clone();
+  target.y -= Math.random() < L.chestChance ? 0.4 : 0.05;
+  const a = target.sub(origin).normalize();
+  // Ebene, die a enthält und sonst waagrecht liegt – dann um a gekippt
+  const side = new THREE.Vector3().crossVectors(a, UP);
+  if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+  side.normalize();
+  const n = new THREE.Vector3().crossVectors(side, a).normalize();
+  n.applyAxisAngle(a, THREE.MathUtils.degToRad((Math.random() * 2 - 1) * L.tilt));
+  const b = new THREE.Vector3().crossVectors(n, a).normalize();
+  const dirSign = Math.random() < 0.5 ? 1 : -1;
+  const s = {
+    start: nowSec, origin, a, b, n, arc, from: -dirSign * arc / 2, to: dirSign * arc / 2,
+    prevPhi: null, hitDone: false, dir: a.clone(),
+  };
+  // Warnfächer
+  s.fan = new THREE.Mesh(new THREE.CircleGeometry(1, 40, -arc / 2, arc), droneFanMat.clone());
+  s.fan.matrixAutoUpdate = false;
+  s.fan.frustumCulled = false;
+  scene.add(s.fan);
+  // Strahl
+  s.beam = new THREE.Group();
+  const core = new THREE.Mesh(droneBeamCoreGeo, droneBeamCoreMat);
+  const glow = new THREE.Mesh(droneBeamGlowGeo, droneBeamGlowMat);
+  core.frustumCulled = glow.frustumCulled = false;
+  s.beam.add(core, glow);
+  s.beam.visible = false;
+  scene.add(s.beam);
+  // Ladekugel vor der Drohne
+  s.muzzle = new THREE.Mesh(unitSphere, droneMuzzleMat);
+  s.muzzle.scale.setScalar(0.001);
+  s.muzzle.position.set(0, 0, 0.13);
+  drone.group.add(s.muzzle);
+  // Warnung: beide Controller brummen leise
+  for (const c of controllers) haptic(c, 0.25, 120);
+  return s;
+}
+
+function updateDroneCharge(s, k) {
+  // Fächer pulsiert immer schneller, Ladekugel wächst
+  const reach = Math.min(CFG.droneLaser.range, environmentDistance(s.origin, s.a, CFG.droneLaser.range) + 0.3);
+  s.fan.matrix.makeBasis(dlTmp.copy(s.a).multiplyScalar(reach), dlTmp2.copy(s.b).multiplyScalar(reach), s.n);
+  s.fan.matrix.setPosition(s.origin);
+  const u = s.fan.material.uniforms;
+  u.uTime.value = nowSec;
+  u.uCharge.value = k;
+  u.uReach.value = reach;
+  s.muzzle.scale.setScalar(0.01 + k * 0.03);
+  if (Math.random() < 0.5) emitSparks(s.muzzle.getWorldPosition(dlTmp), DRONE_LASER_COLOR, 1, 0.5);
+}
+
+// Ein Schild zwischen a und b? Liefert den Abstand ab a (0..1 der Strecke) oder null
+const segD = new THREE.Vector3(), segC = new THREE.Vector3();
+function shieldOnSegment(a, b, out) {
+  let best = null;
+  segD.subVectors(b, a);
+  for (const c of controllers) {
+    const sh = c.userData.shield;
+    if (!sh || !sh.on) continue;
+    const denom = sh.normal.dot(segD);
+    if (Math.abs(denom) < 1e-6) continue;
+    const t = sh.normal.dot(segC.subVectors(sh.center, a)) / denom;
+    if (t <= 0 || t >= 1 || (best && t >= best.t)) continue;
+    const hit = a.clone().addScaledVector(segD, t);
+    if (hit.distanceTo(sh.center) > CFG.shield.radius) continue;
+    best = { t, point: hit, controller: c };
   }
-  update(dt) {
-    const p = this.group.position;
-    if (!this.reflected) { // folgt dir ganz langsam
-      eTmp.copy(playerPos).sub(p).normalize();
-      this.dir.lerp(eTmp, Math.min(1, dt * 0.6)).normalize();
+  if (best && out) out.copy(best.point);
+  return best;
+}
+
+const playerBodyPoints = [
+  { dy: 0, r: 0.13 },    // Kopf
+  { dy: -0.4, r: 0.2 },  // Oberkörper
+];
+
+function updateDroneBeam(drone, s, phi) {
+  s.fan.visible = false;
+  s.muzzle.scale.setScalar(0.03);
+  s.dir.copy(s.a).multiplyScalar(Math.cos(phi)).addScaledVector(s.b, Math.sin(phi));
+  const range = CFG.droneLaser.range;
+  let len = environmentDistance(s.origin, s.dir, range);
+  // Schild im Weg? Dann endet der Strahl dort
+  const end = dlHit.copy(s.origin).addScaledVector(s.dir, len);
+  const blocked = shieldOnSegment(s.origin, end);
+  if (blocked) {
+    len *= blocked.t;
+    shieldStruck(blocked.controller, blocked.point, s);
+  }
+  s.beam.visible = true;
+  s.beam.position.copy(s.origin);
+  s.beam.lookAt(dlTmp.copy(s.origin).add(s.dir));
+  const flicker = 0.8 + Math.random() * 0.4;
+  s.beam.scale.set(flicker, flicker, Math.max(0.01, len));
+  if (len < range - 0.01) emitSparks(dlTmp.copy(s.origin).addScaledVector(s.dir, len), blocked ? 0x8fe3ff : DRONE_LASER_COLOR, 2, 1.2);
+
+  // Treffer: ist der Strahl seit dem letzten Bild über Kopf oder Oberkörper gestrichen?
+  if (!s.hitDone && s.prevPhi !== null) {
+    camera.getWorldPosition(playerPos);
+    const lo = Math.min(s.prevPhi, phi), hi = Math.max(s.prevPhi, phi);
+    for (const bp of playerBodyPoints) {
+      const P = playerPos.clone();
+      P.y += bp.dy;
+      const v = P.clone().sub(s.origin);
+      const dist = v.length();
+      if (dist < 0.05 || dist > len + bp.r) continue;
+      if (Math.abs(v.dot(s.n)) > bp.r) continue;          // nicht in der Ebene des Strahls
+      const theta = Math.atan2(v.dot(s.b), v.dot(s.a));
+      const pad = bp.r / dist;
+      if (theta < lo - pad || theta > hi + pad) continue;  // Strahl ist nicht über diesen Punkt gestrichen
+      if (shieldOnSegment(s.origin, P)) continue;          // Schild dazwischen
+      s.hitDone = true;
+      playerHit(drone);
+      break;
     }
-    p.addScaledVector(this.dir, this.speed * dt).addScaledVector(this.vel, dt);
-    this.vel.multiplyScalar(Math.max(0, 1 - dt * 2));
-    const wobble = 1 + Math.sin(nowSec * 9 + this.life) * 0.06;
-    this.group.scale.set(wobble, 2 - wobble, wobble);
-    this.life -= dt;
-    if (!this.reflected && p.distanceTo(playerPos) < 0.22) {
-      playerHit(this);
-      this.kill(null, null, null, false);
-    } else if (this.life <= 0 || p.y < floorY + 0.05) {
-      this.kill(null, null, null, false);
-    }
   }
-  onWave(dir) { // Druckwelle pustet die Blase zurück
-    this.reflected = true;
-    this.dir.copy(dir);
-    this.speed = 3;
-    this.life = Math.min(this.life, 3);
+  s.prevPhi = phi;
+}
+
+function endDroneSweep(s) {
+  scene.remove(s.fan);
+  s.fan.geometry.dispose();
+  s.fan.material.dispose();
+  scene.remove(s.beam);
+  s.muzzle.parent?.remove(s.muzzle);
+}
+
+// ================= Schutzschild =================
+// Ein Energieschild vor der Hand: sechseckiges Muster, heller Rand, kräuselt sich bei Treffern.
+const SHIELD_COLOR = new THREE.Color(0x66d9ff);
+function makeShield() {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 }, uHit: { value: 0 }, uHitPos: { value: new THREE.Vector2() },
+      uEnergy: { value: 1 }, uFade: { value: 0 }, uColor: { value: SHIELD_COLOR.clone() },
+    },
+    vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      varying vec2 vUv;
+      uniform float uTime, uHit, uEnergy, uFade;
+      uniform vec2 uHitPos;
+      uniform vec3 uColor;
+      float hexDist(vec2 p) { p = abs(p); return max(dot(p, normalize(vec2(1.0, 1.732))), p.x); }
+      vec2 hexCell(vec2 uv) {
+        vec2 r = vec2(1.0, 1.732), h = r * 0.5;
+        vec2 a = mod(uv, r) - h, b = mod(uv - h, r) - h;
+        return dot(a, a) < dot(b, b) ? a : b;
+      }
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float edge = smoothstep(0.38, 0.5, hexDist(hexCell(p * 6.0)));
+        float rim = smoothstep(0.82, 1.0, r);
+        float shimmer = 0.5 + 0.5 * sin(uTime * 3.0 + p.y * 9.0 + p.x * 4.0);
+        float d = length(p - uHitPos);
+        float ripple = uHit * smoothstep(0.25, 0.0, abs(d - (1.0 - uHit) * 1.2)) + uHit * smoothstep(0.35, 0.0, d);
+        float a = 0.05 + edge * (0.16 + 0.12 * shimmer) * (0.4 + 0.6 * uEnergy) + rim * 0.75 + ripple * 0.9;
+        vec3 col = mix(uColor, vec3(1.0, 0.35, 0.3), 1.0 - smoothstep(0.0, 0.35, uEnergy));
+        gl_FragColor = vec4(col, min(1.0, a * uFade));
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(new THREE.CircleGeometry(1, 48), mat);
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  return {
+    mesh, on: false, energy: 1, exhausted: false, fade: 0, hit: 0,
+    center: new THREE.Vector3(), normal: new THREE.Vector3(), lastStruck: null,
+  };
+}
+
+function updateShield(controller, dt) {
+  const ud = controller.userData;
+  const sh = ud.shield;
+  const S = CFG.shield;
+  const gripHeld = ud.inputSource?.gamepad?.buttons?.[1]?.pressed ?? false;
+  if (sh.exhausted && sh.energy >= S.restart) sh.exhausted = false;
+  const want = gripHeld && ud.mode !== 'sword' && !sh.exhausted;
+  if (want && !sh.on) haptic(controller, 0.3, 40);
+  sh.on = want;
+  if (sh.on) {
+    sh.energy -= S.drain * dt;
+    if (sh.energy <= 0) { sh.energy = 0; sh.exhausted = true; sh.on = false; haptic(controller, 1, 200); }
+  } else {
+    sh.energy = Math.min(1, sh.energy + S.recharge * dt);
   }
-  kill(point, dir, cutNormal, byPlayer) {
-    if (byPlayer) addScore(this.points);
-    emitSparks(this.group.position, 0xbfefff, 12, 1.5);
-    this.remove();
+  sh.fade = THREE.MathUtils.clamp(sh.fade + (sh.on ? 8 : -6) * dt, 0, 1);
+  sh.hit = Math.max(0, sh.hit - dt * 2.5);
+  sh.mesh.visible = sh.fade > 0;
+  sh.mesh.position.set(0, 0, -S.distance);
+  sh.mesh.scale.setScalar(S.radius * (0.6 + 0.4 * sh.fade));
+  const u = sh.mesh.material.uniforms;
+  u.uTime.value = nowSec;
+  u.uFade.value = sh.fade;
+  u.uEnergy.value = sh.energy;
+  u.uHit.value = sh.hit;
+  // Lage in der Welt für die Treffer-Prüfung
+  sh.mesh.getWorldPosition(sh.center);
+  sh.normal.set(0, 0, 1).applyQuaternion(sh.mesh.getWorldQuaternion(handQuat));
+}
+
+// Laser trifft Schild: Kräuseln, Funken, Brummen; Energie kostet es einmal pro Durchgang
+function shieldStruck(controller, point, sweep) {
+  const sh = controller.userData.shield;
+  sh.hit = 1;
+  const local = sh.mesh.worldToLocal(point.clone());
+  sh.mesh.material.uniforms.uHitPos.value.set(local.x, local.y);
+  if (sh.lastStruck !== sweep) {
+    sh.lastStruck = sweep;
+    sh.energy = Math.max(0, sh.energy - CFG.shield.hitCost);
+    if (sh.energy === 0) { sh.exhausted = true; sh.on = false; }
   }
+  if (Math.random() < 0.6) emitSparks(point, 0x8fe3ff, 2, 1.5);
+  haptic(controller, 0.7, 30);
 }
 
 // ---- Klötzchen-Golem: wackelt auf dich zu und zerfällt in seine Einzelklötze ----
@@ -2991,7 +3251,9 @@ for (let i = 0; i < 2; i++) {
   controller.userData = {
     mode: 'push', active: false, inputSource: null, lastPulse: 0, lastShot: 0,
     angle: CFG.push.angle, power: 1, showUntil: 0, fx, weapons, settings: {},
+    shield: makeShield(),
   };
+  controller.add(controller.userData.shield.mesh);
 
   controller.addEventListener('connected', (e) => {
     controller.userData.inputSource = e.data;
@@ -3014,10 +3276,6 @@ for (let i = 0; i < 2; i++) {
     }
   });
   controller.addEventListener('selectend', () => { controller.userData.active = false; }); // losgelassen
-  controller.addEventListener('squeezestart', () => {                                        // Grip
-    // Mit dem Schwert in der Hand greift man automatisch zu – dann keine neue Mauer
-    if (controller.userData.mode !== 'sword') respawnInFront();
-  });
   scene.add(controller);
 
   const grip = renderer.xr.getControllerGrip(i); // für das 3D-Modell des Controllers
@@ -3084,6 +3342,7 @@ renderer.setAnimationLoop((time, frame) => {
   }
 
   for (const c of controllers) {
+    updateShield(c, dt);
     const adjusting = updateStick(c, dt, now);
     switch (c.userData.mode) {
       case 'pull': updatePull(c, dt, time, adjusting); break;
