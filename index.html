@@ -177,7 +177,7 @@ const CFG = {
     edgeLeaves: 18,       // Blätter pro Meter Kante, die über den Rand hängen
     vineSpacing: 0.3,     // mittlerer Abstand der Ranken, die von Tischkanten hängen (Meter)
     wallVineSpacing: 0.45,// mittlerer Abstand der Lianen an den Wänden (Meter)
-    maxLeaves: 14000,     // Obergrenze für alle Blätter zusammen (Leistung: weniger, falls es ruckelt)
+    maxLeaves: 11000,     // Obergrenze für alle Blätter zusammen (Leistung: weniger, falls es ruckelt)
     sway: 1,              // Stärke des Wiegens im Wind (0 = still)
   },
   // Raum-Mesh (genaue Form von Möbeln und Wänden aus dem Raumscan der Quest 3, nicht nur Rechtecke)
@@ -188,7 +188,7 @@ const CFG = {
     topLeaves: 16,        // Blätter pro m² auf allem, was nach oben zeigt (Möbel, Kisten, Fensterbänke …)
     sideIvy: 9,           // Efeublätter pro m² an senkrechten Flächen (unten dichter)
     baseFerns: 5,         // Farne/Gras pro m² am Fuß von Wänden und Möbeln
-    maxLeaves: 7000,      // Obergrenze für Blätter auf dem Raum-Mesh
+    maxLeaves: 5000,      // Obergrenze für Blätter auf dem Raum-Mesh (Leistung: weniger, falls es ruckelt)
   },
 };
 const urlParams = new URLSearchParams(location.search);
@@ -311,9 +311,12 @@ const hud = (() => {
 scene.add(camera); // nötig, damit die Anzeige an der Kamera mitgezeichnet wird
 
 let referenceResets = 0;
+let hudFrames = 0; // gezeichnete Bilder seit der letzten Anzeige (für die Bildrate)
 
 function updateHud(now) {
   if (!hud.mesh.visible || now - hud.lastUpdate < 0.25) return;
+  hud.fps = Math.round(hudFrames / (now - hud.lastUpdate));
+  hudFrames = 0;
   hud.lastUpdate = now;
   camera.getWorldPosition(headPos);
 
@@ -331,7 +334,7 @@ function updateHud(now) {
     `Wände: ${walls.size}   Scan ${planeFloorY === null ? '–' : planeFloorY.toFixed(2)}  Tiefe ${hitFloorY === null ? '–' : hitFloorY.toFixed(2)} (${hitSamples.length})`,
     `Meshes: ${meshCount < 0 ? 'keine' : meshCount}  Raum-Mesh: ${globalMeshTris ? globalMeshTris + ' Dreiecke' : 'nein'}  Jungle: ${CFG.jungle.enabled ? [...jungleDecos.values()].filter(d => !d.rejected).length + ' Teile' : 'aus'}`,
     `Kopf: x ${headPos.x.toFixed(2)}  y ${headPos.y.toFixed(2)}  z ${headPos.z.toFixed(2)}   Abstand Ring: ${toMarker.toFixed(2)} m`,
-    `Blöcke: ${objects.length}  Gegner: ${enemies.length}   max. bewegt: ${maxMoved.toFixed(2)} m   unter Boden: ${belowFloor}`,
+    `${hud.fps} FPS  Blöcke: ${objects.length}  Gegner: ${enemies.length}   max. bewegt: ${maxMoved.toFixed(2)} m   unter Boden: ${belowFloor}`,
   ];
   const ctx = hud.canvas.getContext('2d');
   ctx.clearRect(0, 0, 640, 320);
@@ -514,8 +517,6 @@ const jungleGroup = new THREE.Group();
 scene.add(jungleGroup);
 const jungleTime = { value: 0 };
 const jungleDecos = new Map(); // XRPlane (oder Demo-Fläche) -> { group, leaves, changed }
-let jungleDirty = false;
-let jungleLastRebuild = 0;
 const LEAF_KINDS = ['leaf', 'fern', 'grass'];
 const FRAME_LABELS = new Set(['door', 'window', 'wall art', 'screen']);
 const SOFT_LABELS = new Set(['couch', 'bed']);
@@ -646,6 +647,9 @@ function addSway(mat, amount) {
         transformed.x += sin(uTime * 1.7 + ph) * sw;
         transformed.z += sin(uTime * 2.3 + ph * 1.3) * sw * 0.7;
       #endif`);
+    // Ersatz für das Umgebungslicht (das Lambert nicht kennt): etwas Grundhelligkeit von allen Seiten
+    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>',
+      'outgoingLight += diffuseColor.rgb * 0.45;\n#include <opaque_fragment>');
   };
 }
 
@@ -656,18 +660,18 @@ const leafGeos = {
 };
 const leafMats = {};
 for (const kind of LEAF_KINDS) {
-  leafMats[kind] = new THREE.MeshStandardMaterial({
-    map: makeLeafTexture(kind), alphaTest: 0.5, alphaToCoverage: true,
-    side: THREE.DoubleSide, roughness: 0.65, metalness: 0,
+  // Lambert statt PBR: tausende Blätter, da zählt jede Rechnung pro Pixel
+  leafMats[kind] = new THREE.MeshLambertMaterial({
+    map: makeLeafTexture(kind), alphaTest: 0.5, alphaToCoverage: true, side: THREE.DoubleSide,
   });
   addSway(leafMats[kind], kind === 'grass' ? 0.08 : 0.1);
 }
-const leafMeshes = {}; // Sorte -> InstancedMesh (alle Flächen zusammen)
-const mossMat = new THREE.MeshStandardMaterial({
+const mossMat = new THREE.MeshLambertMaterial({
   map: makeMossTexture(), transparent: true, opacity: CFG.jungle.mossOpacity, depthWrite: false,
-  side: THREE.DoubleSide, roughness: 1, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, vertexColors: true,
+  side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, vertexColors: true,
 });
-const vineMat = new THREE.MeshStandardMaterial({ color: 0x55722f, roughness: 0.9, metalness: 0 });
+const vineMat = new THREE.MeshLambertMaterial({ color: 0x55722f });
+mossMat.color.setScalar(1.3);
 
 // ---- Hilfen zum Platzieren ----
 const _bx = new THREE.Vector3(), _by = new THREE.Vector3(), _bz = new THREE.Vector3();
@@ -963,50 +967,47 @@ function decoratePlane(plane, matrix) {
   deco.baseInv = matrix.clone().invert();
   deco.delta = new THREE.Matrix4();
   deco.group.matrixAutoUpdate = false;
+  finishLeaves(deco);
   jungleGroup.add(deco.group);
   jungleDecos.set(plane, deco);
-  jungleDirty = true;
 }
 
 function removeDeco(plane) {
   const d = jungleDecos.get(plane);
   if (!d) return;
   jungleGroup.remove(d.group);
-  d.group.traverse(o => { if (o.geometry) o.geometry.dispose(); });
+  // Blatt-Geometrien sind geteilt: nur die Instanz-Daten freigeben
+  d.group.traverse(o => { if (o.isInstancedMesh) o.dispose(); else if (o.geometry) o.geometry.dispose(); });
+  if (!d.isMesh) planeLeafCount -= d.leafCount || 0;
   jungleDecos.delete(plane);
-  jungleDirty = true;
 }
 
 function clearJungle() {
   for (const plane of [...jungleDecos.keys()]) removeDeco(plane);
-  rebuildLeaves(); // sofort, auch wenn der Jungle danach aus ist
-  jungleDirty = false;
 }
 
-// Alle Blätter aller Flächen in je ein InstancedMesh pro Sorte packen
-function rebuildLeaves() {
-  let budget = CFG.jungle.maxLeaves;
+// Die Blätter einer Fläche einmalig in je ein InstancedMesh pro Sorte packen. Sie hängen in der Gruppe der Fläche:
+// verschiebt die Quest die Fläche, wandert nur die Gruppe mit – nichts muss neu gebaut werden.
+let planeLeafCount = 0;
+function finishLeaves(deco) {
+  let budget = deco.isMesh ? Infinity : CFG.jungle.maxLeaves - planeLeafCount;
+  deco.leafCount = 0;
   for (const kind of LEAF_KINDS) {
-    if (leafMeshes[kind]) { jungleGroup.remove(leafMeshes[kind]); leafMeshes[kind].dispose(); leafMeshes[kind] = null; }
-    const list = [];
-    for (const d of jungleDecos.values()) if (!d.isMesh) for (const l of d.leaves[kind]) list.push([l, d.delta]);
-    for (const d of jungleDecos.values()) if (d.isMesh) for (const l of d.leaves[kind]) list.push([l, d.delta]);
-    const count = Math.min(list.length, budget);
+    const list = deco.leaves[kind];
+    const count = Math.max(0, Math.min(list.length, budget));
     budget -= count;
     if (count === 0) continue;
     const mesh = new THREE.InstancedMesh(leafGeos[kind], leafMats[kind], count);
-    const m = new THREE.Matrix4();
     for (let i = 0; i < count; i++) {
-      const [l, delta] = list[i];
-      mesh.setMatrixAt(i, delta ? m.multiplyMatrices(delta, l.m) : l.m);
-      mesh.setColorAt(i, l.c);
+      mesh.setMatrixAt(i, list[i].m);
+      mesh.setColorAt(i, list[i].c);
     }
-    mesh.instanceMatrix.needsUpdate = true;
-    mesh.instanceColor.needsUpdate = true;
-    mesh.computeBoundingSphere();
-    jungleGroup.add(mesh);
-    leafMeshes[kind] = mesh;
+    mesh.computeBoundingSphere(); // so fallen Pflanzen außerhalb des Blickfelds weg
+    deco.group.add(mesh);
+    deco.leafCount += count;
   }
+  if (!deco.isMesh) planeLeafCount += deco.leafCount;
+  deco.leaves = null;
 }
 
 // Soll diese waagrechte Fläche bewachsen werden? Boden und Decke nicht.
@@ -1039,7 +1040,6 @@ function followPose(deco, matrix) {
   deco.delta.multiplyMatrices(matrix, deco.baseInv);
   deco.group.matrix.copy(deco.delta);
   deco.group.matrixWorldNeedsUpdate = true;
-  jungleDirty = true;
 }
 
 const jungleMatrix = new THREE.Matrix4();
@@ -1067,11 +1067,6 @@ function updateJungle(frame, now) {
       if (wantsJungle(plane, jungleMatrix)) decoratePlane(plane, jungleMatrix);
       else jungleDecos.set(plane, { group: new THREE.Group(), leaves: { leaf: [], fern: [], grass: [] }, changed: plane.lastChangedTime, rejected: true, checked: now });
     }
-  }
-  if (jungleDirty && now - jungleLastRebuild > 0.25) {
-    jungleDirty = false;
-    jungleLastRebuild = now;
-    rebuildLeaves();
   }
 }
 
@@ -1117,59 +1112,68 @@ const occluderMat = new THREE.ShaderMaterial({
 
 const skinTex = makeMossTexture();
 skinTex.repeat.set(1, 1);
+// weiche, kachelbare Flecken (Graustufen) als Maske, wo Moos wächst
+function makeNoiseTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 128, 128);
+  const rng = makeRng(11);
+  g.filter = 'blur(6px)';
+  for (let i = 0; i < 70; i++) {
+    const x = rng() * 128, y = rng() * 128, r = 6 + rng() * 18, l = Math.floor(rng() * 255);
+    for (const dx of [-128, 0, 128]) for (const dy of [-128, 0, 128]) {
+      g.beginPath(); g.arc(x + dx, y + dy, r, 0, Math.PI * 2); g.fillStyle = `rgb(${l},${l},${l})`; g.fill();
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+const skinNoise = makeNoiseTexture();
 const skinMat = new THREE.ShaderMaterial({
-  uniforms: { uMoss: { value: skinTex }, uFloor: { value: 0 }, uOpacity: { value: CFG.room.skinOpacity } },
+  uniforms: { uMoss: { value: skinTex }, uNoise: { value: skinNoise }, uFloor: { value: 0 }, uOpacity: { value: CFG.room.skinOpacity } },
   vertexShader: `
-    varying vec3 vW;
+    uniform float uFloor;
+    varying vec2 vUv;
     varying vec3 vN;
+    varying float vH;
     void main() {
       vec4 w = modelMatrix * vec4(position, 1.0);
-      vW = w.xyz;
-      vN = normalize(mat3(modelMatrix) * normal);
+      vec3 n = normalize(mat3(modelMatrix) * normal);
+      vN = n;
+      vH = w.y - uFloor;
+      // Projektion von der Seite, auf die die Fläche am meisten zeigt (pro Dreieck gleich, weil flach)
+      vec3 an = abs(n);
+      vUv = an.y > max(an.x, an.z) ? w.xz : (an.x > an.z ? w.zy : w.xy);
       gl_Position = projectionMatrix * viewMatrix * w;
     }`,
   fragmentShader: `
     uniform sampler2D uMoss;
-    uniform float uFloor;
+    uniform sampler2D uNoise;
     uniform float uOpacity;
-    varying vec3 vW;
+    varying vec2 vUv;
     varying vec3 vN;
-    float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
-    float noise(vec3 x) {
-      vec3 i = floor(x), f = fract(x);
-      f = f * f * (3.0 - 2.0 * f);
-      return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
-                 mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
-    }
+    varying float vH;
     void main() {
-      vec3 n = normalize(vN);
-      float h = vW.y - uFloor;
-      // Textur von drei Seiten projiziert, damit sie auf jeder Form ohne Verzerrung liegt
-      vec3 bw = pow(abs(n), vec3(4.0));
-      bw /= bw.x + bw.y + bw.z;
-      vec2 s = vec2(2.2);
-      vec4 tx = texture2D(uMoss, vW.zy * s) * bw.x + texture2D(uMoss, vW.xz * s) * bw.y + texture2D(uMoss, vW.xy * s) * bw.z;
-      float nz = noise(vW * 2.5) * 0.65 + noise(vW * 7.0) * 0.35;
+      vec4 tx = texture2D(uMoss, vUv * 2.2);
+      float nz = texture2D(uNoise, vUv * 0.45 + vH * 0.13).r;
       float a = 0.0;
-      if (n.y > 0.55) {
-        // nach oben: Möbel dicht bemoost, der Boden nur fleckig
-        a = h > 0.1 ? smoothstep(0.25, 0.45, nz + 0.2) : smoothstep(0.6, 0.75, nz) * 0.75;
-      } else if (n.y > -0.35) {
-        // steil: wächst vom Boden aus hoch, oben nur noch einzelne Flecken
-        float grow = 1.0 - smoothstep(0.1, 1.7, h);
-        a = smoothstep(0.6, 0.76, nz + grow * 0.5);
-        // ein Saum aus Moos dort, wo es auf den Boden trifft
-        a = max(a, 1.0 - smoothstep(0.0, 0.12 + nz * 0.1, h));
+      if (vN.y > 0.55) {
+        a = vH > 0.1 ? smoothstep(0.2, 0.4, nz + 0.2) : smoothstep(0.55, 0.7, nz) * 0.75;
+      } else if (vN.y > -0.35) {
+        float grow = 1.0 - smoothstep(0.1, 1.7, vH);
+        a = smoothstep(0.55, 0.72, nz + grow * 0.5);
+        a = max(a, 1.0 - smoothstep(0.0, 0.12 + nz * 0.1, vH));
       }
       a *= clamp(tx.a * 1.4, 0.0, 1.0) * uOpacity;
-      if (a < 0.02) discard;
-      vec3 col = tx.rgb * (0.75 + 0.35 * max(n.y, 0.0)) * (0.85 + 0.3 * nz);
+      vec3 col = tx.rgb * (0.75 + 0.35 * max(vN.y, 0.0)) * (0.85 + 0.3 * nz);
       gl_FragColor = vec4(col, a);
       #include <colorspace_fragment>
     }`,
   transparent: true,
   depthWrite: false,
-  side: THREE.DoubleSide,
+  side: THREE.FrontSide,
 });
 
 const contourMat = new THREE.LineBasicMaterial({ color: 0x7dffd8, transparent: true, opacity: 0.7, depthWrite: false });
@@ -1265,9 +1269,9 @@ function decorateRoomMesh(key, geo, matrix) {
   deco.baseInv = matrix.clone().invert();
   deco.delta = new THREE.Matrix4();
   deco.group.matrixAutoUpdate = false;
+  finishLeaves(deco);
   jungleGroup.add(deco.group);
   jungleDecos.set(key, deco);
-  jungleDirty = true;
 }
 
 function removeRoomMesh(key) {
@@ -1304,16 +1308,18 @@ function buildRoomMesh(key, matrix) {
     r.skin.renderOrder = 1;
     r.group.add(r.occluder, r.skin);
   }
-  // Konturen: für das Raum-Mesh und für die Möbel-Quader
-  r.contour = new THREE.LineSegments(new THREE.EdgesGeometry(geo, CFG.room.contourAngle), contourMat);
-  r.group.add(r.contour);
   applyRoomVisibility(r);
 }
 
 function applyRoomVisibility(r) {
   if (r.occluder) r.occluder.visible = SETTINGS.occlusion;
   if (r.skin) r.skin.visible = CFG.jungle.enabled;
-  if (r.contour) r.contour.visible = SETTINGS.contours && (r.global || !hasGlobalMesh());
+  const showContour = SETTINGS.contours && (r.global || !hasGlobalMesh());
+  if (showContour && !r.contour && r.geo) { // Konturen erst bauen, wenn sie gebraucht werden (teuer bei großen Netzen)
+    r.contour = new THREE.LineSegments(new THREE.EdgesGeometry(r.geo, CFG.room.contourAngle), contourMat);
+    r.group.add(r.contour);
+  }
+  if (r.contour) r.contour.visible = showContour;
 }
 const hasGlobalMesh = () => { for (const r of roomMeshes.values()) if (r.global) return true; return false; };
 function applyAllRoomVisibility() { for (const r of roomMeshes.values()) applyRoomVisibility(r); }
@@ -1332,9 +1338,10 @@ function updateRoomMeshes(frame, now) {
     if (!pose) continue;
     roomMatrix.fromArray(pose.transform.matrix);
     let r = roomMeshes.get(m);
-    if (!r || r.changed !== m.lastChangedTime) {
+    if (!r || (r.changed !== m.lastChangedTime && now - r.built > 10)) {
       buildRoomMesh(m, roomMatrix);
       r = roomMeshes.get(m);
+      r.built = now;
     } else if (poseMoved(r.pose, roomMatrix)) {
       r.pose.copy(roomMatrix);
       r.group.matrix.copy(roomMatrix);
@@ -4399,6 +4406,7 @@ renderer.setAnimationLoop((time, frame) => {
   const rawDt = clock.getDelta();
   const dt = Math.min(rawDt, 1 / 30);
   const realNow = time / 1000;
+  hudFrames++;
   pollPauseButtons();
   if (pause.active) pausedTime += rawDt;
   const now = realNow - pausedTime; // Spielzeit: steht in der Pause still
